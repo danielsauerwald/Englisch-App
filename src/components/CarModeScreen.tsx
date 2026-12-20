@@ -21,6 +21,7 @@ import {
   geminiClientService,
   GeminiClientError,
   formatErrorDiagnostics,
+  type FormattedErrorDiagnostics,
 } from '../services/geminiClientService.ts';
 
 interface CarModeScreenProps {
@@ -53,11 +54,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   const [interimTranscript, setInterimTranscript] = useState('');
   const [lastUserSpeech, setLastUserSpeech] = useState('');
   const [apiError, setApiError] = useState<string | null>(null);
-  const [apiErrorDiag, setApiErrorDiag] = useState<{
-    statusLine: string | null;
-    modelsLine: string | null;
-    endpointLine: string | null;
-  } | null>(null);
+  const [apiErrorDiag, setApiErrorDiag] = useState<FormattedErrorDiagnostics | null>(null);
 
   // 3.5s Denkpause (Extended thinking buffer before sending to Gemini)
   const [silenceCountdown, setSilenceCountdown] = useState<number | null>(null);
@@ -899,20 +896,34 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
               </h3>
             </div>
             <p className="text-xs sm:text-sm text-rose-200/90">
-              {apiError.includes('404')
-                ? 'Die aufgerufene Modell-ID wurde vom Endpunkt nicht gefunden. Bitte prüfe die Modell-Konfiguration.'
+              {apiErrorDiag?.sourceLine?.includes('Eigener Server')
+                ? 'Der Fehler kam vom eigenen Server / Hosting (die Backend-Route hat diesen Status zurückgegeben, bevor Google erreicht wurde).'
+                : apiErrorDiag?.sourceLine?.includes('Google Gemini API')
+                ? 'Die Google Gemini API hat diesen Fehler zurückgegeben. Details siehe unten und in der Konsole.'
                 : 'Der automatische Ausweichversuch war nicht erfolgreich. Du kannst den letzten Schritt manuell wiederholen oder einfach weitersprechen.'}
             </p>
-            {(apiErrorDiag?.statusLine ||
+            {(apiErrorDiag?.sourceLine ||
+              apiErrorDiag?.urlLine ||
+              apiErrorDiag?.statusLine ||
               apiErrorDiag?.modelsLine ||
+              apiErrorDiag?.bodyLine ||
               apiErrorDiag?.endpointLine) && (
-              <div className="px-2.5 py-1.5 rounded-lg bg-rose-950/90 border border-rose-500/40 font-mono text-[11px] leading-snug text-rose-200 break-words space-y-0.5">
+              <div className="px-2.5 py-2 rounded-lg bg-rose-950/90 border border-rose-500/40 font-mono text-[11px] leading-snug text-rose-200 break-words space-y-1">
+                {apiErrorDiag.sourceLine && (
+                  <div className="font-bold text-rose-100">{apiErrorDiag.sourceLine}</div>
+                )}
+                {apiErrorDiag.urlLine && (
+                  <div className="text-rose-200 break-all">{apiErrorDiag.urlLine}</div>
+                )}
                 {apiErrorDiag.statusLine && <div>{apiErrorDiag.statusLine}</div>}
                 {apiErrorDiag.modelsLine && (
                   <div className="text-rose-300/90">{apiErrorDiag.modelsLine}</div>
                 )}
+                {apiErrorDiag.bodyLine && (
+                  <div className="text-amber-200/95 break-words">{apiErrorDiag.bodyLine}</div>
+                )}
                 {apiErrorDiag.endpointLine && (
-                  <div className="text-rose-300/80">{apiErrorDiag.endpointLine}</div>
+                  <div className="text-rose-300/75">{apiErrorDiag.endpointLine}</div>
                 )}
               </div>
             )}

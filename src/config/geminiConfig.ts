@@ -7,6 +7,11 @@ export const FALLBACK_MODEL_ID = 'gemini-3.5-flash-lite' as const;
 export const TTS_MODEL_ID = 'gemini-3.8-flash-lite-tts' as const;
 export const TTS_FALLBACK_MODEL_ID = 'gemini-3.8-flash-tts' as const;
 
+export const GOOGLE_INTERACTIONS_URL =
+  'https://generativelanguage.googleapis.com/v1beta/interactions' as const;
+export const GOOGLE_MODELS_URL =
+  'https://generativelanguage.googleapis.com/v1beta/models' as const;
+
 export const AI_VOICE_OPTIONS = [
   { id: 'Kore', label: 'Kore', description: 'Klar & warm (Standard)' },
   { id: 'Puck', label: 'Puck', description: 'Lebendig & freundlich' },

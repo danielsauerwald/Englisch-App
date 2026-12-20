@@ -21,6 +21,40 @@ async function startServer() {
 
   app.use(express.json({ limit: '1mb' }));
 
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('X-DriveEnglish-Backend', 'express');
+    next();
+  });
+
+  const buildErrorPayload = (error: any, fallbackEndpoint: string) => {
+    const status = error instanceof GeminiServiceError ? error.status : 500;
+    const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
+    const retryable = error instanceof GeminiServiceError ? error.retryable : true;
+    const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
+    const modelsCalled = error instanceof GeminiServiceError ? error.modelsCalled : undefined;
+    const endpoint = error instanceof GeminiServiceError ? error.endpoint : fallbackEndpoint;
+    const errorSource = error instanceof GeminiServiceError ? error.errorSource : 'server';
+    const requestUrl = error instanceof GeminiServiceError ? error.requestUrl : undefined;
+    const httpMethod = error instanceof GeminiServiceError ? error.httpMethod : 'POST';
+    const rawErrorBody = error instanceof GeminiServiceError ? error.rawErrorBody : String(error?.message || '');
+    const message = error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen';
+
+    return {
+      error: message,
+      message,
+      status,
+      code,
+      retryable,
+      attempts,
+      modelsCalled,
+      endpoint,
+      errorSource,
+      requestUrl,
+      httpMethod,
+      rawErrorBody,
+    };
+  };
+
   // API Endpoints
   app.get('/api/version', (_req, res) => {
     res.json({
@@ -65,21 +99,7 @@ async function startServer() {
       sendEvent('done', result);
     } catch (error: any) {
       if (!closed && error?.code !== 'ABORTED') {
-        const status = error instanceof GeminiServiceError ? error.status : 500;
-        const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
-        const retryable = error instanceof GeminiServiceError ? error.retryable : true;
-        const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
-        const modelsCalled = error instanceof GeminiServiceError ? error.modelsCalled : undefined;
-        const endpoint = error instanceof GeminiServiceError ? error.endpoint : 'REST (Interactions API) → /api/chat/stream';
-        sendEvent('error', {
-          status,
-          code,
-          retryable,
-          attempts,
-          modelsCalled,
-          endpoint,
-          message: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
-        });
+        sendEvent('error', buildErrorPayload(error, 'REST (Interactions API) → /api/chat/stream'));
       }
     } finally {
       if (!res.writableEnded) {
@@ -100,21 +120,8 @@ async function startServer() {
       res.json(result);
     } catch (error: any) {
       if (res.writableEnded) return;
-      const status = error instanceof GeminiServiceError ? error.status : 500;
-      const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
-      const retryable = error instanceof GeminiServiceError ? error.retryable : true;
-      const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
-      const modelsCalled = error instanceof GeminiServiceError ? error.modelsCalled : undefined;
-      const endpoint = error instanceof GeminiServiceError ? error.endpoint : 'REST (Interactions API v1beta) → /api/tts';
-      res.status(status).json({
-        error: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
-        status,
-        code,
-        retryable,
-        attempts,
-        modelsCalled,
-        endpoint,
-      });
+      const payload = buildErrorPayload(error, 'REST (Interactions API v1beta) → /api/tts');
+      res.status(payload.status).json(payload);
     }
   });
 
@@ -130,21 +137,8 @@ async function startServer() {
       res.json(result);
     } catch (error: any) {
       if (res.writableEnded) return;
-      const status = error instanceof GeminiServiceError ? error.status : 500;
-      const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
-      const retryable = error instanceof GeminiServiceError ? error.retryable : true;
-      const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
-      const modelsCalled = error instanceof GeminiServiceError ? error.modelsCalled : undefined;
-      const endpoint = error instanceof GeminiServiceError ? error.endpoint : 'REST (Interactions API) → /api/chat';
-      res.status(status).json({
-        error: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
-        status,
-        code,
-        retryable,
-        attempts,
-        modelsCalled,
-        endpoint,
-      });
+      const payload = buildErrorPayload(error, 'REST (Interactions API) → /api/chat');
+      res.status(payload.status).json(payload);
     }
   });
 
@@ -160,22 +154,28 @@ async function startServer() {
       res.json(result);
     } catch (error: any) {
       if (res.writableEnded) return;
-      const status = error instanceof GeminiServiceError ? error.status : 500;
-      const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
-      const retryable = error instanceof GeminiServiceError ? error.retryable : true;
-      const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
-      const modelsCalled = error instanceof GeminiServiceError ? error.modelsCalled : undefined;
-      const endpoint = error instanceof GeminiServiceError ? error.endpoint : 'REST (Interactions API) → /api/evaluate';
-      res.status(status).json({
-        error: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
-        status,
-        code,
-        retryable,
-        attempts,
-        modelsCalled,
-        endpoint,
-      });
+      const payload = buildErrorPayload(error, 'REST (Interactions API) → /api/evaluate');
+      res.status(payload.status).json(payload);
     }
+  });
+
+  // Explicit JSON 404 for any unmatched /api/* path so server routing errors are clearly identified
+  app.use('/api', (req, res) => {
+    const requestUrl = `${req.protocol}://${req.get('host')}${req.originalUrl}`;
+    const payload = {
+      error: `Route auf eigenem Server nicht gefunden: ${req.method} ${req.originalUrl}`,
+      message: `Route auf eigenem Server nicht gefunden: ${req.method} ${req.originalUrl}`,
+      status: 404,
+      code: 'NOT_FOUND',
+      retryable: false,
+      errorSource: 'server',
+      requestUrl,
+      httpMethod: req.method,
+      endpoint: `Eigener Server → ${req.originalUrl}`,
+      rawErrorBody: `Cannot ${req.method} ${req.originalUrl}`,
+    };
+    console.error('[DriveEnglish Backend 404]', payload);
+    res.status(404).json(payload);
   });
 
   if (isDev) {

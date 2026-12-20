@@ -55,6 +55,12 @@ export default defineConfig(() => {
           runtimeCaching: [
             {
               urlPattern: /^\/api\//,
+              method: 'GET',
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /^\/api\//,
+              method: 'POST',
               handler: 'NetworkOnly',
             },
           ],

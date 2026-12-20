@@ -18,7 +18,10 @@ import {
 } from './types/index.ts';
 import { storageService, DEFAULT_SETTINGS } from './services/storageService.ts';
 import { useAppUpdate } from './hooks/useAppUpdate.ts';
-import { geminiClientService } from './services/geminiClientService.ts';
+import {
+  geminiClientService,
+  formatErrorDiagnostics,
+} from './services/geminiClientService.ts';
 
 export default function App() {
   // Navigation
@@ -132,7 +135,17 @@ export default function App() {
       setEvaluationReport(newReport);
     } catch (err: any) {
       console.error('Failed to evaluate session with Gemini:', err);
-      setEvalError(err.message || 'Modell vorübergehend ausgelastet – erneut versuchen');
+      const diag = formatErrorDiagnostics(err);
+      const details = [
+        err?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
+        diag.sourceLine,
+        diag.urlLine,
+        diag.statusLine,
+        diag.bodyLine,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      setEvalError(details);
     } finally {
       setIsEvaluating(false);
     }

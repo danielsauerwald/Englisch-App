@@ -3,6 +3,8 @@ import {
   GEMINI_CONFIG,
   FALLBACK_MODEL_ID,
   ALLOWED_AI_VOICES,
+  GOOGLE_INTERACTIONS_URL,
+  GOOGLE_MODELS_URL,
   type AiVoiceName,
 } from '../config/geminiConfig.ts';
 
@@ -86,7 +88,9 @@ export interface SpeechResponsePayload {
 
 export type AllowedAiVoice = AiVoiceName;
 
-export const NOT_FOUND_ERROR_MESSAGE = 'Modell nicht gefunden (404) – Modell-ID prüfen';
+export type ErrorSource = 'google' | 'server';
+
+export const NOT_FOUND_ERROR_MESSAGE = 'HTTP 404 (NOT_FOUND)';
 export const OVERLOAD_ERROR_MESSAGE = 'Modell vorübergehend ausgelastet – erneut versuchen';
 
 export class GeminiServiceError extends Error {
@@ -96,6 +100,10 @@ export class GeminiServiceError extends Error {
   public readonly attempts?: ModelAttemptDiagnostic[];
   public readonly modelsCalled?: string[];
   public readonly endpoint?: string;
+  public readonly errorSource: ErrorSource;
+  public readonly requestUrl?: string;
+  public readonly httpMethod?: string;
+  public readonly rawErrorBody?: string;
 
   constructor(
     message: string,
@@ -106,6 +114,10 @@ export class GeminiServiceError extends Error {
       attempts?: ModelAttemptDiagnostic[];
       modelsCalled?: string[];
       endpoint?: string;
+      errorSource?: ErrorSource;
+      requestUrl?: string;
+      httpMethod?: string;
+      rawErrorBody?: string;
     }
   ) {
     super(message);
@@ -116,6 +128,10 @@ export class GeminiServiceError extends Error {
     this.attempts = options.attempts;
     this.modelsCalled = options.modelsCalled;
     this.endpoint = options.endpoint;
+    this.errorSource = options.errorSource ?? 'google';
+    this.requestUrl = options.requestUrl;
+    this.httpMethod = options.httpMethod;
+    this.rawErrorBody = options.rawErrorBody;
   }
 }
 
@@ -160,23 +176,108 @@ let cachedAiClient: GoogleGenAI | null = null;
 let cachedAudioAiClient: GoogleGenAI | null = null;
 let cachedApiKey: string | null = null;
 
+function sanitizeUrlForLogs(rawUrl?: string): string {
+  const url = (rawUrl || GOOGLE_INTERACTIONS_URL).trim();
+  return url.replace(/([?&]key=)[^&]+/gi, '$1***REDACTED***');
+}
+
+function extractRawResponseBody(err: any): string {
+  if (typeof err?.body === 'string' && err.body.trim()) {
+    return err.body.trim();
+  }
+  if (err?.body && typeof err.body === 'object') {
+    try {
+      return JSON.stringify(err.body);
+    } catch {
+      // fall through
+    }
+  }
+  if (err?.error && typeof err.error === 'object') {
+    try {
+      return JSON.stringify(err.error);
+    } catch {
+      // fall through
+    }
+  }
+  return String(err?.message || err || '').trim();
+}
+
+function extractHumanErrorMessage(rawBody: string, fallback: string): string {
+  if (!rawBody) return fallback;
+  try {
+    const parsed = JSON.parse(rawBody);
+    const msg =
+      parsed?.error?.message ||
+      parsed?.message ||
+      (typeof parsed?.error === 'string' ? parsed.error : null);
+    if (typeof msg === 'string' && msg.trim()) {
+      return msg.trim();
+    }
+  } catch {
+    // Plain text or SDK formatted message
+  }
+  return rawBody.length > 300 ? `${rawBody.slice(0, 300)}...` : rawBody;
+}
+
+function extractUpstreamUrl(err: any): string {
+  const rawUrl =
+    typeof err?.rawResponse?.url === 'string' && err.rawResponse.url.trim()
+      ? err.rawResponse.url
+      : typeof err?.requestUrl === 'string' && err.requestUrl.trim()
+      ? err.requestUrl
+      : GOOGLE_INTERACTIONS_URL;
+  return sanitizeUrlForLogs(rawUrl);
+}
+
+function logUpstreamError(context: string, err: any, model: string, status: number, errorCode: string): {
+  requestUrl: string;
+  httpMethod: string;
+  rawErrorBody: string;
+} {
+  const requestUrl = extractUpstreamUrl(err);
+  const httpMethod = 'POST';
+  const rawErrorBody = extractRawResponseBody(err);
+  console.error(`[Google Gemini API Error] ${context}`, {
+    source: 'google',
+    httpMethod,
+    requestUrl,
+    status,
+    errorCode,
+    model,
+    responseBody: rawErrorBody,
+  });
+  return { requestUrl, httpMethod, rawErrorBody };
+}
+
 function getValidatedApiKey(): string {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new GeminiServiceError(
       'GEMINI_API_KEY ist nicht konfiguriert. Bitte prüfe die API-Key-Einstellungen.',
-      { status: 500, code: 'AUTH', retryable: false }
+      {
+        status: 500,
+        code: 'AUTH',
+        retryable: false,
+        errorSource: 'server',
+        requestUrl: GOOGLE_INTERACTIONS_URL,
+        httpMethod: 'POST',
+      }
     );
   }
   return apiKey;
 }
 
+/**
+ * Shared server-side GoogleGenAI client targeting POST https://generativelanguage.googleapis.com/v1beta/interactions
+ * with x-goog-api-key header and bare model IDs (no "models/" prefix).
+ */
 function getAiClient(): GoogleGenAI {
   const apiKey = getValidatedApiKey();
   if (!cachedAiClient || cachedApiKey !== apiKey) {
     cachedApiKey = apiKey;
     cachedAiClient = new GoogleGenAI({
       apiKey,
+      apiVersion: 'v1beta',
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
@@ -218,7 +319,7 @@ async function logAvailableModelsOn404(failedModel: string): Promise<void> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     try {
-      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+      const res = await fetch(GOOGLE_MODELS_URL, {
         method: 'GET',
         headers: {
           'x-goog-api-key': apiKey,
@@ -227,7 +328,13 @@ async function logAvailableModelsOn404(failedModel: string): Promise<void> {
         signal: controller.signal,
       });
       if (!res.ok) {
-        console.warn('[Gemini 404 safeguard] GET /v1beta/models failed with HTTP', res.status);
+        const errBody = await res.text().catch(() => '');
+        console.warn('[Gemini 404 safeguard] GET /v1beta/models failed:', {
+          url: GOOGLE_MODELS_URL,
+          method: 'GET',
+          status: res.status,
+          responseBody: errBody,
+        });
         return;
       }
       const data = (await res.json()) as { models?: Array<{ name?: string }> };
@@ -235,7 +342,7 @@ async function logAvailableModelsOn404(failedModel: string): Promise<void> {
         .map((m) => m.name?.replace(/^models\//, '') || '')
         .filter(Boolean);
       console.warn(
-        `[Gemini 404 safeguard] Modell-ID "${failedModel}" nicht gefunden. Verfügbare Modelle (${availableModels.length}):`,
+        `[Gemini 404 safeguard] 404 bei Modell-ID "${failedModel}". Verfügbare Modelle (${availableModels.length}):`,
         availableModels.join(', ')
       );
     } finally {
@@ -409,34 +516,43 @@ function buildAttemptPlan(cfg: ModelRoutingConfig): string[] {
   return models;
 }
 
-function buildNotFoundMessage(modelsCalled?: string[]): string {
-  if (modelsCalled && modelsCalled.length > 0) {
-    return `Modell nicht gefunden (404) – verwendete Modell-ID: ${modelsCalled.join(', ')}`;
-  }
-  return NOT_FOUND_ERROR_MESSAGE;
-}
-
 function normalizeFinalError(
   err: any,
   attempts?: ModelAttemptDiagnostic[],
-  endpoint?: string
+  endpoint?: string,
+  meta?: {
+    errorSource?: ErrorSource;
+    requestUrl?: string;
+    httpMethod?: string;
+    rawErrorBody?: string;
+  }
 ): GeminiServiceError {
   const safeAttempts = attempts && attempts.length > 0 ? attempts : undefined;
   const modelsCalled = safeAttempts
     ? Array.from(new Set(safeAttempts.map((a) => a.model)))
     : undefined;
+  const requestUrl = meta?.requestUrl ?? extractUpstreamUrl(err);
+  const httpMethod = meta?.httpMethod ?? 'POST';
+  const rawErrorBody = meta?.rawErrorBody ?? extractRawResponseBody(err);
+  const errorSource: ErrorSource =
+    meta?.errorSource ?? (err instanceof GeminiServiceError ? err.errorSource : 'google');
 
   if (err instanceof GeminiServiceError) {
     const resolvedEndpoint = endpoint ?? err.endpoint;
     const resolvedModels = modelsCalled ?? err.modelsCalled;
     if (err.status === 404 || err.code === 'NOT_FOUND') {
-      return new GeminiServiceError(buildNotFoundMessage(resolvedModels), {
+      const realMsg = extractHumanErrorMessage(rawErrorBody, err.message || NOT_FOUND_ERROR_MESSAGE);
+      return new GeminiServiceError(`HTTP 404 (Google API): ${realMsg}`, {
         status: 404,
         code: 'NOT_FOUND',
         retryable: false,
         attempts: safeAttempts ?? err.attempts,
         modelsCalled: resolvedModels,
         endpoint: resolvedEndpoint,
+        errorSource,
+        requestUrl,
+        httpMethod,
+        rawErrorBody,
       });
     }
     if (err.code === 'OVERLOADED' || err.code === 'TIMEOUT') {
@@ -447,6 +563,10 @@ function normalizeFinalError(
         attempts: safeAttempts ?? err.attempts,
         modelsCalled: resolvedModels,
         endpoint: resolvedEndpoint,
+        errorSource,
+        requestUrl,
+        httpMethod,
+        rawErrorBody,
       });
     }
     return new GeminiServiceError(err.message, {
@@ -456,27 +576,47 @@ function normalizeFinalError(
       attempts: safeAttempts ?? err.attempts,
       modelsCalled: resolvedModels,
       endpoint: resolvedEndpoint,
+      errorSource,
+      requestUrl,
+      httpMethod,
+      rawErrorBody,
     });
   }
 
   const status = extractStatusCode(err);
-  const rawMsg = String(err?.message || err || '');
+  const rawMsg = rawErrorBody || String(err?.message || err || '');
 
   if (status === 401 || status === 403 || rawMsg.includes('API_KEY_INVALID')) {
     return new GeminiServiceError(
-      'API-Schlüssel ungültig oder ohne Berechtigung. Bitte in den Einstellungen prüfen.',
-      { status: 403, code: 'AUTH', retryable: false, attempts: safeAttempts, modelsCalled, endpoint }
+      `HTTP ${status} (Google API): ${extractHumanErrorMessage(rawMsg, 'API-Schlüssel ungültig oder ohne Berechtigung.')}`,
+      {
+        status: status === 401 ? 401 : 403,
+        code: 'AUTH',
+        retryable: false,
+        attempts: safeAttempts,
+        modelsCalled,
+        endpoint,
+        errorSource: 'google',
+        requestUrl,
+        httpMethod,
+        rawErrorBody: rawMsg,
+      }
     );
   }
 
   if (status === 404) {
-    return new GeminiServiceError(buildNotFoundMessage(modelsCalled), {
+    const realMsg = extractHumanErrorMessage(rawMsg, NOT_FOUND_ERROR_MESSAGE);
+    return new GeminiServiceError(`HTTP 404 (Google API): ${realMsg}`, {
       status: 404,
       code: 'NOT_FOUND',
       retryable: false,
       attempts: safeAttempts,
       modelsCalled,
       endpoint,
+      errorSource: 'google',
+      requestUrl,
+      httpMethod,
+      rawErrorBody: rawMsg,
     });
   }
 
@@ -488,17 +628,28 @@ function normalizeFinalError(
       attempts: safeAttempts,
       modelsCalled,
       endpoint,
+      errorSource: 'google',
+      requestUrl,
+      httpMethod,
+      rawErrorBody: rawMsg,
     });
   }
 
-  return new GeminiServiceError(OVERLOAD_ERROR_MESSAGE, {
-    status,
-    code: 'UNKNOWN',
-    retryable: true,
-    attempts: safeAttempts,
-    modelsCalled,
-    endpoint,
-  });
+  return new GeminiServiceError(
+    extractHumanErrorMessage(rawMsg, OVERLOAD_ERROR_MESSAGE),
+    {
+      status,
+      code: 'UNKNOWN',
+      retryable: true,
+      attempts: safeAttempts,
+      modelsCalled,
+      endpoint,
+      errorSource: 'google',
+      requestUrl,
+      httpMethod,
+      rawErrorBody: rawMsg,
+    }
+  );
 }
 
 /**
@@ -741,27 +892,21 @@ export async function processChatStream(
       const status = extractStatusCode(err);
       const errorCode = extractErrorCode(err, status);
       attempts.push({ role, model, status, errorCode });
-      console.warn('[Gemini chat attempt failed]', {
-        role,
-        model,
-        status,
-        errorCode,
-        endpoint: endpointLabel,
-      });
+      const errMeta = logUpstreamError('processChatStream', err, model, status, errorCode);
 
       // Never retry mid-stream after tokens have already been sent to the client
       if (emittedAnyToken) {
-        throw normalizeFinalError(err, attempts, endpointLabel);
+        throw normalizeFinalError(err, attempts, endpointLabel, { ...errMeta, errorSource: 'google' });
       }
 
       // Immediately abort on 404 (log available models once via GET /v1beta/models, no blind retry)
       if (status === 404) {
         await logAvailableModelsOn404(model);
-        throw normalizeFinalError(err, attempts, endpointLabel);
+        throw normalizeFinalError(err, attempts, endpointLabel, { ...errMeta, errorSource: 'google' });
       }
 
       if (status === 400 || status === 401 || status === 403) {
-        throw normalizeFinalError(err, attempts, endpointLabel);
+        throw normalizeFinalError(err, attempts, endpointLabel, { ...errMeta, errorSource: 'google' });
       }
 
       const isLastAttempt = attemptIdx >= plan.length - 1;
@@ -780,11 +925,16 @@ export async function processChatStream(
         continue;
       }
 
-      throw normalizeFinalError(err, attempts, endpointLabel);
+      throw normalizeFinalError(err, attempts, endpointLabel, { ...errMeta, errorSource: 'google' });
     }
   }
 
-  throw normalizeFinalError(lastError, attempts, endpointLabel);
+  throw normalizeFinalError(lastError, attempts, endpointLabel, {
+    errorSource: 'google',
+    requestUrl: extractUpstreamUrl(lastError),
+    httpMethod: 'POST',
+    rawErrorBody: extractRawResponseBody(lastError),
+  });
 }
 
 /**
@@ -916,22 +1066,16 @@ Return scores (0-100) for grammarScore, vocabScore, fluencyScore, overallScore; 
       const status = extractStatusCode(err);
       const errorCode = extractErrorCode(err, status);
       attempts.push({ role, model, status, errorCode });
-      console.warn('[Gemini evaluate attempt failed]', {
-        role,
-        model,
-        status,
-        errorCode,
-        endpoint: endpointLabel,
-      });
+      const errMeta = logUpstreamError('processEvaluation', err, model, status, errorCode);
 
       // Immediately abort on 404 (log available models once, no blind retry)
       if (status === 404) {
         await logAvailableModelsOn404(model);
-        throw normalizeFinalError(err, attempts, endpointLabel);
+        throw normalizeFinalError(err, attempts, endpointLabel, { ...errMeta, errorSource: 'google' });
       }
 
       if (status === 400 || status === 401 || status === 403) {
-        throw normalizeFinalError(err, attempts, endpointLabel);
+        throw normalizeFinalError(err, attempts, endpointLabel, { ...errMeta, errorSource: 'google' });
       }
 
       const isLastAttempt = attemptIdx >= plan.length - 1;
@@ -943,11 +1087,16 @@ Return scores (0-100) for grammarScore, vocabScore, fluencyScore, overallScore; 
         continue;
       }
 
-      throw normalizeFinalError(err, attempts, endpointLabel);
+      throw normalizeFinalError(err, attempts, endpointLabel, { ...errMeta, errorSource: 'google' });
     }
   }
 
-  throw normalizeFinalError(lastError, attempts, endpointLabel);
+  throw normalizeFinalError(lastError, attempts, endpointLabel, {
+    errorSource: 'google',
+    requestUrl: extractUpstreamUrl(lastError),
+    httpMethod: 'POST',
+    rawErrorBody: extractRawResponseBody(lastError),
+  });
 }
 
 /**
@@ -1066,22 +1215,16 @@ export async function synthesizeSpeech(
       const status = extractStatusCode(err);
       const errorCode = extractErrorCode(err, status);
       attempts.push({ role, model, status, errorCode });
-      console.warn('[Gemini TTS attempt failed]', {
-        role,
-        model,
-        status,
-        errorCode,
-        endpoint: endpointLabel,
-      });
+      const errMeta = logUpstreamError('synthesizeSpeech', err, model, status, errorCode);
 
       // Immediately abort on 404 (log available models once, no blind retry)
       if (status === 404) {
         await logAvailableModelsOn404(model);
-        throw normalizeFinalError(err, attempts, endpointLabel);
+        throw normalizeFinalError(err, attempts, endpointLabel, { ...errMeta, errorSource: 'google' });
       }
 
       if (status === 400 || status === 401 || status === 403) {
-        throw normalizeFinalError(err, attempts, endpointLabel);
+        throw normalizeFinalError(err, attempts, endpointLabel, { ...errMeta, errorSource: 'google' });
       }
 
       if (attemptIdx >= ttsPlan.length - 1) break;
@@ -1092,9 +1235,14 @@ export async function synthesizeSpeech(
         continue;
       }
 
-      throw normalizeFinalError(err, attempts, endpointLabel);
+      throw normalizeFinalError(err, attempts, endpointLabel, { ...errMeta, errorSource: 'google' });
     }
   }
 
-  throw normalizeFinalError(lastError, attempts, endpointLabel);
+  throw normalizeFinalError(lastError, attempts, endpointLabel, {
+    errorSource: 'google',
+    requestUrl: extractUpstreamUrl(lastError),
+    httpMethod: 'POST',
+    rawErrorBody: extractRawResponseBody(lastError),
+  });
 }

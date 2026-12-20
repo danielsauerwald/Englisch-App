@@ -70,7 +70,7 @@ export const EvaluationModal: React.FC<EvaluationModalProps> = ({
             </div>
           </div>
 
-          <p className="text-xs sm:text-sm text-rose-200 font-mono bg-black/60 p-4 rounded-xl border border-rose-900 break-words leading-relaxed">
+          <p className="text-xs sm:text-sm text-rose-200 font-mono bg-black/60 p-4 rounded-xl border border-rose-900 break-words whitespace-pre-line leading-relaxed">
             {errorMessage}
           </p>
 
