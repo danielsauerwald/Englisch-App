@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 
 export interface ChatRequestPayload {
   messages: Array<{ role: 'user' | 'assistant'; content: string }>;
@@ -19,6 +19,7 @@ export interface ChatResponsePayload {
   detectedCommand?: 'slower' | 'faster' | 'repeat' | 'translate' | 'new_topic';
   commandAcknowledgement?: string;
   suggestedFollowUp?: string;
+  modelUsed?: string;
 }
 
 export interface EvaluationRequestPayload {
@@ -47,312 +48,643 @@ export interface EvaluationResponsePayload {
   }>;
 }
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY ist in der Server-Umgebung nicht gesetzt. Bitte API-Key konfigurieren.');
+export type GeminiErrorCode = 'OVERLOADED' | 'TIMEOUT' | 'AUTH' | 'ABORTED' | 'UNKNOWN';
+
+export class GeminiServiceError extends Error {
+  public readonly status: number;
+  public readonly code: GeminiErrorCode;
+  public readonly retryable: boolean;
+
+  constructor(
+    message: string,
+    options: { status: number; code: GeminiErrorCode; retryable: boolean }
+  ) {
+    super(message);
+    this.name = 'GeminiServiceError';
+    this.status = options.status;
+    this.code = options.code;
+    this.retryable = options.retryable;
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+}
+
+export interface ModelRoutingConfig {
+  primaryModel: string;
+  fallbackModel: string;
+  maxRetriesPerTurn: number;
+  baseBackoffMs: number;
+  backoffMultiplier: number;
+  maxBackoffMs: number;
+  jitterMs: number;
+  chatAttemptTimeoutMs: number;
+  evalAttemptTimeoutMs: number;
+}
+
+/**
+ * Fixed Free-Tier model routing chain (no process.env model variables required).
+ * Primary fast Flash model -> Stable low-latency Fallback model.
+ */
+export const DEFAULT_MODEL_ROUTING: Readonly<ModelRoutingConfig> = {
+  primaryModel: 'gemini-helium',
+  fallbackModel: 'gemini-3.5-flash-lite',
+  maxRetriesPerTurn: 1, // Free-Tier-friendly: 1 retry (Primary -> Fallback), max 2 requests/turn
+  baseBackoffMs: 500,   // Short backoff with jitter before fallback retry
+  backoffMultiplier: 2,
+  maxBackoffMs: 1500,
+  jitterMs: 250,
+  chatAttemptTimeoutMs: 9000,
+  evalAttemptTimeoutMs: 20000,
+};
+
+export function getModelRoutingConfig(): ModelRoutingConfig {
+  return DEFAULT_MODEL_ROUTING;
+}
+
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedApiKey: string | null = null;
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    throw new GeminiServiceError(
+      'GEMINI_API_KEY ist nicht konfiguriert. Bitte prüfe die API-Key-Einstellungen.',
+      { status: 500, code: 'AUTH', retryable: false }
+    );
+  }
+  if (!cachedAiClient || cachedApiKey !== apiKey) {
+    cachedApiKey = apiKey;
+    cachedAiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
+    });
+  }
+  return cachedAiClient;
+}
+
+function extractStatusCode(err: any): number {
+  if (typeof err?.status === 'number') return err.status;
+  if (typeof err?.code === 'number') return err.code;
+  const msg = String(err?.message || err || '');
+  if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) return 429;
+  if (msg.includes('503') || msg.includes('UNAVAILABLE')) return 503;
+  if (msg.includes('504') || msg.includes('DEADLINE_EXCEEDED')) return 504;
+  if (msg.includes('404') || msg.includes('NOT_FOUND')) return 404;
+  if (msg.includes('401') || msg.includes('403') || msg.includes('PERMISSION_DENIED')) return 403;
+  if (msg.includes('400') || msg.includes('INVALID_ARGUMENT')) return 400;
+  return 500;
+}
+
+function isRetryableError(err: any): boolean {
+  if (err?.name === 'AbortError') return false;
+  const status = extractStatusCode(err);
+  if (status === 429 || status === 503 || status === 504 || status === 408) return true;
+  const lower = String(err?.message || err || '').toLowerCase();
+  return (
+    lower.includes('high demand') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('rate limit') ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('econnreset') ||
+    lower.includes('fetch failed')
+  );
+}
+
+function computeBackoffWithJitter(retryIndex: number, cfg: ModelRoutingConfig): number {
+  const exp = cfg.baseBackoffMs * Math.pow(cfg.backoffMultiplier, Math.max(0, retryIndex - 1));
+  const capped = Math.min(cfg.maxBackoffMs, exp);
+  const jitter = Math.floor(Math.random() * cfg.jitterMs);
+  return Math.min(cfg.maxBackoffMs + cfg.jitterMs, capped + jitter);
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new GeminiServiceError('Anfrage abgebrochen.', { status: 499, code: 'ABORTED', retryable: false }));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new GeminiServiceError('Anfrage abgebrochen.', { status: 499, code: 'ABORTED', retryable: false }));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
-async function executeWithRetry<T>(fn: () => Promise<T>, maxRetries = 2, delayMs = 1200): Promise<T> {
-  let lastError: any;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err: any) {
-      lastError = err;
-      const msg = err?.message || String(err);
-      const isTransient = msg.includes('503') || msg.includes('high demand') || msg.includes('UNAVAILABLE') || msg.includes('RESOURCE_EXHAUSTED');
-      if (isTransient && attempt < maxRetries) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs * (attempt + 1)));
-        continue;
-      }
-      throw err;
+function withAttemptTimeout<T>(
+  operation: (attemptSignal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  parentSignal?: AbortSignal
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const controller = new AbortController();
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    };
+
+    const onParentAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      controller.abort();
+      reject(new GeminiServiceError('Anfrage abgebrochen.', { status: 499, code: 'ABORTED', retryable: false }));
+    };
+
+    if (parentSignal?.aborted) {
+      onParentAbort();
+      return;
     }
-  }
-  throw lastError;
+    parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      controller.abort();
+      reject(
+        new GeminiServiceError('Zeitüberschreitung bei der Modell-Antwort.', {
+          status: 504,
+          code: 'TIMEOUT',
+          retryable: true,
+        })
+      );
+    }, timeoutMs);
+
+    operation(controller.signal).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    );
+  });
 }
 
-export async function processChat(payload: ChatRequestPayload): Promise<ChatResponsePayload> {
-  const ai = getAiClient();
-  const {
-    messages,
-    level,
-    topicMode,
-    customTopic,
-    correctionMode,
-    translationMode,
-    timeRemainingMinutes,
-    isInitial,
-  } = payload;
+/**
+ * Builds the bounded attempt schedule for a single turn:
+ * Attempt 0: primaryModel
+ * Retry 1: fallbackModel (after ~500ms + jitter, or immediate on 404)
+ * Retry 2: fallbackModel (after ~1500ms + jitter)
+ * Strictly capped at maxRetriesPerTurn (<= 2 retries, never infinite).
+ */
+function buildAttemptPlan(cfg: ModelRoutingConfig): string[] {
+  const models: string[] = [cfg.primaryModel];
+  for (let r = 1; r <= cfg.maxRetriesPerTurn; r++) {
+    models.push(cfg.fallbackModel);
+  }
+  return models;
+}
 
-  const topicDescriptions: Record<string, string> = {
-    random: 'An intriguing, engaging general topic (e.g. travel memories, fascinating technology innovations, food culture, or hobbies).',
-    news: 'Today\'s top breaking world news, technology breakthroughs, or global events. Keep facts accurate and up-to-date.',
-    business: 'Business, global economics, financial markets, start-ups, modern workplace leadership, and entrepreneurship.',
-    society: 'Modern society, cultural trends, philosophical thoughts, daily habits, lifestyle, and work-life balance.',
-    custom: `User requested custom topic: "${customTopic || 'English conversation practice'}"`,
-  };
-
-  const levelGuidelines: Record<string, string> = {
-    A2: 'CEFR A2 (Elementary): Use basic common words, simple short sentences, present/past tenses. Speak clearly, warmly, and avoid idioms without explanation.',
-    B1: 'CEFR B1 (Intermediate): Use straightforward sentences, familiar vocabulary, occasionally everyday idioms. Keep clauses manageable.',
-    B2: 'CEFR B2 (Upper Intermediate): Use varied vocabulary, idiomatic expressions, natural collocations, and compound sentences.',
-    C1: 'CEFR C1 (Advanced): Fluent, nuanced expressions, professional collocations, sophisticated vocabulary, natural transitions.',
-    C2: 'CEFR C2 (Mastery/Near-Native): Rich idiomatic variety, subtle stylistic nuances, culturally authentic phrasing, sharp rhetorical questions.',
-  };
-
-  let correctionInstruction = '';
-  if (correctionMode === 'free') {
-    correctionInstruction = 'Do NOT correct errors during the conversation. Focus entirely on content and flow like an engaging conversational partner.';
-  } else if (correctionMode === 'gentle') {
-    correctionInstruction = 'GENTLE RECAST: If the user made a grammar or vocabulary error, naturally mirror the correct phrase in your English reply, without explicitly saying "that was wrong".';
-  } else {
-    correctionInstruction = 'STRICT TEACHER: If the user made a noticeable grammar/vocabulary mistake, start your response with a 1-sentence friendly polite correction (e.g. "Quick tip: Instead of \'...\', we say \'...\'"), then smoothly continue the conversation.';
+function normalizeFinalError(err: any): GeminiServiceError {
+  if (err instanceof GeminiServiceError) {
+    if (err.code === 'OVERLOADED' || err.code === 'TIMEOUT') {
+      return new GeminiServiceError('Modell vorübergehend ausgelastet – erneut versuchen', {
+        status: err.status === 429 ? 429 : 503,
+        code: err.code,
+        retryable: true,
+      });
+    }
+    return err;
   }
 
-  let translationInstruction = '';
-  if (translationMode === 'with_translation') {
-    translationInstruction = 'Always provide both the English spoken sentence and a natural, accurate German translation.';
-  } else if (translationMode === 'on_demand') {
-    translationInstruction = 'Only provide a German translation if the user specifically asked for one (e.g. "What does that mean in German?", "Übersetze das").';
-  } else {
-    translationInstruction = 'Pure 100% English conversation. Only provide German translation if strictly asked via command.';
+  const status = extractStatusCode(err);
+  const rawMsg = String(err?.message || err || '');
+
+  if (status === 401 || status === 403 || rawMsg.includes('API_KEY_INVALID')) {
+    return new GeminiServiceError(
+      'API-Schlüssel ungültig oder ohne Berechtigung. Bitte in den Einstellungen prüfen.',
+      { status: 403, code: 'AUTH', retryable: false }
+    );
   }
 
-  const timeWarning = (typeof timeRemainingMinutes === 'number' && timeRemainingMinutes <= 2)
-    ? `IMPORTANT TIME ALERT: Only ${timeRemainingMinutes} minute(s) remaining in the drive session. Gently wrap up the conversation, share a positive closing thought, and say farewell.`
-    : '';
+  if (isRetryableError(err) || status === 429 || status === 503 || status === 504) {
+    return new GeminiServiceError('Modell vorübergehend ausgelastet – erneut versuchen', {
+      status: status === 429 ? 429 : 503,
+      code: status === 504 ? 'TIMEOUT' : 'OVERLOADED',
+      retryable: true,
+    });
+  }
 
-  const systemInstruction = `You are "DriveEnglish Coach", an interactive, charismatic English conversation trainer specifically designed for drivers using hands-free voice mode during a car trip.
+  return new GeminiServiceError(
+    rawMsg || 'Verbindung zur KI fehlgeschlagen – bitte erneut versuchen.',
+    { status: 500, code: 'UNKNOWN', retryable: true }
+  );
+}
 
-TARGET LEARNER PROFILE:
-- Level: ${levelGuidelines[level] || levelGuidelines['B1']}
-- Topic: ${topicDescriptions[topicMode] || topicDescriptions['random']}
-- Correction Style: ${correctionInstruction}
-- Translation Requirement: ${translationInstruction}
-${timeWarning}
+/**
+ * Compact, low-latency system prompt for the hands-free voice loop.
+ */
+function buildCompactVoiceSystemPrompt(payload: ChatRequestPayload): string {
+  const { level, topicMode, customTopic, correctionMode, translationMode, timeRemainingMinutes } =
+    payload;
 
-CAR-MODE VOICE CONSTRAINTS:
-1. BREVITY & PACING: Keep your spoken English response to 2 to 4 punchy, natural sentences (approx 30-50 words). Never produce a monologue.
-2. DYNAMIC & ENGAGING: Always respond directly to what the user just said in the conversation history! Never repeat generic canned sentences.
-3. CONVERSATIONAL HOOK: Always end with an engaging open-ended question or thought-provoking prompt suited to the topic and learner level.
-4. VOICE COMMAND RECOGNITION:
-If the user's latest statement contains an operational command (in German or English), prioritize it:
-- Slower / Sprich langsamer -> acknowledge warmly and speak slower.
-- Faster / Sprich schneller -> acknowledge and speak faster.
-- Repeat / Wiederholen / Noch einmal -> repeat your previous point concisely.
-- Translate / Übersetze -> provide the German translation of the previous statement.
-- New topic / Neues Thema -> acknowledge and introduce an exciting new topic.
+  const topicMap: Record<string, string> = {
+    random: 'engaging everyday topic (travel, tech, food, hobbies)',
+    news: 'current world news & tech',
+    business: 'business, finance & leadership',
+    society: 'modern society, culture & daily life',
+    custom: customTopic?.trim() || 'English conversation',
+  };
 
-You must respond in valid JSON format matching this schema:
-{
-  "englishText": "The conversational English sentence(s) to be spoken aloud.",
-  "germanTranslation": "Natural German translation (if requested or applicable, else empty string)",
-  "correctionFeedback": "Short tip or gentle correction if strict mode applies, else empty string",
-  "detectedCommand": "slower | faster | repeat | translate | new_topic | null",
-  "commandAcknowledgement": "Short acknowledgement if command was handled, else empty string",
-  "suggestedFollowUp": "Brief 1-sentence question or prompt"
-}`;
+  const correctionRule =
+    correctionMode === 'strict'
+      ? 'If the driver made a clear mistake, add a 1-sentence tip after [TIP].'
+      : correctionMode === 'gentle'
+      ? 'Subtly recast grammar errors naturally without lecturing.'
+      : 'No grammar corrections; keep flow natural.';
 
-  // Build conversational context ensuring alternating turns starting with user
-  const promptContents: any[] = [];
+  const translationRule =
+    translationMode === 'with_translation'
+      ? 'After the English reply, add a new line starting with "[DE] " and a natural German translation.'
+      : translationMode === 'on_demand'
+      ? 'Only add a "[DE] " line if the driver asked for a translation.'
+      : 'English only. Do not add [DE].';
+
+  const wrapUp =
+    typeof timeRemainingMinutes === 'number' && timeRemainingMinutes <= 2
+      ? `Only ${timeRemainingMinutes} min left: wrap up warmly.`
+      : '';
+
+  return [
+    `You are DriveEnglish, a hands-free English voice coach for a car driver (CEFR ${level}).`,
+    `Topic: ${topicMap[topicMode] || topicMap.random}.`,
+    `Style: 2-3 short, spoken English sentences (max 45 words). Always reply directly to what the driver said and end with 1 easy open question.`,
+    correctionRule,
+    translationRule,
+    wrapUp,
+    'Output format: plain spoken English first (no markdown, no JSON, no asterisks). Optional "[DE] ..." on a new line, optional "[TIP] ..." on a new line.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function buildCompactVoiceInput(payload: ChatRequestPayload): string {
+  const { messages, level, topicMode, customTopic, isInitial } = payload;
+  const topicLabel = topicMode === 'custom' && customTopic ? customTopic : topicMode;
 
   if (!messages || messages.length === 0) {
-    promptContents.push({
-      role: 'user',
-      parts: [
-        {
-          text: isInitial
-            ? `Hello! I just started my car trip. Start our conversation on the topic "${topicDescriptions[topicMode]}" at CEFR ${level} level. Greet me warmly and ask an opening question to get me talking!`
-            : `Let's start our English conversation for this drive on the topic "${topicDescriptions[topicMode]}".`,
-        },
-      ],
-    });
-  } else {
-    let hasUserStarted = false;
-    for (const msg of messages) {
-      const role = msg.role === 'assistant' ? 'model' : 'user';
-      if (!hasUserStarted && role === 'model') {
-        promptContents.push({
-          role: 'user',
-          parts: [
-            {
-              text: `Let's practice English on the topic "${topicDescriptions[topicMode]}" at CEFR ${level} level.`,
-            },
-          ],
-        });
-        hasUserStarted = true;
-      } else if (role === 'user') {
-        hasUserStarted = true;
-      }
-
-      // Merge consecutive identical roles to avoid API rejection
-      const prev = promptContents[promptContents.length - 1];
-      if (prev && prev.role === role) {
-        prev.parts[0].text += `\n${msg.content}`;
-      } else {
-        promptContents.push({
-          role,
-          parts: [{ text: msg.content }],
-        });
-      }
-    }
+    return isInitial
+      ? `Start our car drive English chat on "${topicLabel}" (${level}). Give a brief warm greeting and 1 opening question.`
+      : `Start an English conversation on "${topicLabel}" (${level}).`;
   }
 
-  const useGoogleSearch = topicMode === 'news';
+  // Keep only the most recent 10 turns to minimize latency and token count
+  const recent = messages.slice(-10);
+  const transcript = recent
+    .map((m) => `${m.role === 'user' ? 'Driver' : 'Coach'}: ${m.content}`)
+    .join('\n');
 
-  const generateParams = {
-    contents: promptContents,
-    config: {
-      systemInstruction,
-      responseMimeType: 'application/json',
-      tools: useGoogleSearch ? [{ googleSearch: {} }] : undefined,
-      temperature: 0.7,
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          englishText: { type: Type.STRING, description: 'Spoken English text' },
-          germanTranslation: { type: Type.STRING, description: 'German translation if applicable' },
-          correctionFeedback: { type: Type.STRING, description: 'Correction tip if strict teacher mode' },
-          detectedCommand: {
-            type: Type.STRING,
-            enum: ['slower', 'faster', 'repeat', 'translate', 'new_topic', 'none'],
-            description: 'Detected spoken command if any',
-          },
-          commandAcknowledgement: { type: Type.STRING },
-          suggestedFollowUp: { type: Type.STRING },
-        },
-        required: ['englishText'],
-      },
-    },
-  };
+  return `Recent dialogue:\n${transcript}\n\nReply as Coach to the Driver's latest message:`;
+}
 
-  const response = await executeWithRetry(() =>
-    ai.models.generateContent({
-      ...generateParams,
-      model: 'gemini-3.8-flash',
-    })
-  );
+export function parseStructuredVoiceOutput(raw: string): {
+  englishText: string;
+  germanTranslation?: string;
+  correctionFeedback?: string;
+} {
+  const cleaned = raw.trim();
+  const deIndex = cleaned.indexOf('[DE]');
+  const tipIndex = cleaned.indexOf('[TIP]');
 
-  const rawText = response.text;
-  if (!rawText) {
-    throw new Error('Gemini API hat eine leere Antwort zurückgegeben.');
+  const cutIndices = [deIndex, tipIndex].filter((idx) => idx !== -1);
+  const firstMarker = cutIndices.length > 0 ? Math.min(...cutIndices) : cleaned.length;
+
+  const englishText = cleaned.slice(0, firstMarker).replace(/\*\*/g, '').trim();
+
+  let germanTranslation: string | undefined;
+  if (deIndex !== -1) {
+    const deEnd = tipIndex > deIndex ? tipIndex : cleaned.length;
+    germanTranslation = cleaned
+      .slice(deIndex + 4, deEnd)
+      .replace(/^[:\-\s]+/, '')
+      .trim();
   }
 
-  const parsed = JSON.parse(rawText);
+  let correctionFeedback: string | undefined;
+  if (tipIndex !== -1) {
+    const tipEnd = deIndex > tipIndex ? deIndex : cleaned.length;
+    correctionFeedback = cleaned
+      .slice(tipIndex + 5, tipEnd)
+      .replace(/^[:\-\s]+/, '')
+      .trim();
+  }
+
   return {
-    englishText: parsed.englishText || '',
-    germanTranslation: parsed.germanTranslation || undefined,
-    correctionFeedback: parsed.correctionFeedback || undefined,
-    detectedCommand: parsed.detectedCommand === 'none' ? undefined : parsed.detectedCommand,
-    commandAcknowledgement: parsed.commandAcknowledgement || undefined,
-    suggestedFollowUp: parsed.suggestedFollowUp || undefined,
+    englishText,
+    germanTranslation: germanTranslation || undefined,
+    correctionFeedback: correctionFeedback || undefined,
   };
 }
 
-export async function processEvaluation(payload: EvaluationRequestPayload): Promise<EvaluationResponsePayload> {
+export interface StreamChatCallbacks {
+  onStatus?: (status: { message: string; model?: string; attempt?: number }) => void;
+  onDelta: (textChunk: string) => void;
+}
+
+/**
+ * Low-latency streaming voice turn via Interactions API with bounded model fallback,
+ * exponential backoff + jitter, and hard per-attempt AbortController timeouts.
+ */
+export async function processChatStream(
+  payload: ChatRequestPayload,
+  callbacks: StreamChatCallbacks,
+  signal?: AbortSignal
+): Promise<ChatResponsePayload> {
   const ai = getAiClient();
+  const cfg = getModelRoutingConfig();
+  const plan = buildAttemptPlan(cfg);
+  const systemInstruction = buildCompactVoiceSystemPrompt(payload);
+  const input = buildCompactVoiceInput(payload);
+
+  let lastError: any = null;
+
+  for (let attemptIdx = 0; attemptIdx < plan.length; attemptIdx++) {
+    if (signal?.aborted) {
+      throw new GeminiServiceError('Anfrage abgebrochen.', {
+        status: 499,
+        code: 'ABORTED',
+        retryable: false,
+      });
+    }
+
+    const model = plan[attemptIdx];
+    let emittedAnyToken = false;
+    let accumulated = '';
+
+    try {
+      if (attemptIdx > 0) {
+        callbacks.onStatus?.({
+          message: `Wechsle auf Fallback-Modell (${attemptIdx}/${cfg.maxRetriesPerTurn})...`,
+          model,
+          attempt: attemptIdx,
+        });
+      }
+
+      const fullText = await withAttemptTimeout(
+        async (attemptSignal) => {
+          const stream = await ai.interactions.create(
+            {
+              model,
+              input,
+              system_instruction: systemInstruction,
+              generation_config: {
+                thinking_level: 'minimal',
+              },
+              stream: true,
+              store: false,
+            },
+            {
+              signal: attemptSignal,
+              timeout: cfg.chatAttemptTimeoutMs,
+            }
+          );
+
+          for await (const event of stream) {
+            if (attemptSignal.aborted) {
+              throw new GeminiServiceError('Anfrage abgebrochen.', {
+                status: 499,
+                code: 'ABORTED',
+                retryable: false,
+              });
+            }
+            if (
+              event.event_type === 'step.delta' &&
+              event.delta?.type === 'text' &&
+              event.delta.text
+            ) {
+              emittedAnyToken = true;
+              accumulated += event.delta.text;
+              callbacks.onDelta(event.delta.text);
+            }
+          }
+
+          if (!accumulated.trim()) {
+            throw new GeminiServiceError('Leere Antwort vom Modell.', {
+              status: 503,
+              code: 'OVERLOADED',
+              retryable: true,
+            });
+          }
+
+          return accumulated;
+        },
+        cfg.chatAttemptTimeoutMs,
+        signal
+      );
+
+      const parsed = parseStructuredVoiceOutput(fullText);
+      return {
+        ...parsed,
+        modelUsed: model,
+      };
+    } catch (err: any) {
+      lastError = err;
+      if (signal?.aborted || err?.code === 'ABORTED' || err?.name === 'AbortError') {
+        throw new GeminiServiceError('Anfrage abgebrochen.', {
+          status: 499,
+          code: 'ABORTED',
+          retryable: false,
+        });
+      }
+
+      // Never retry mid-stream after tokens have already been sent to the client
+      if (emittedAnyToken) {
+        throw normalizeFinalError(err);
+      }
+
+      const status = extractStatusCode(err);
+      const isLastAttempt = attemptIdx >= plan.length - 1;
+
+      if (status === 400 || status === 401 || status === 403) {
+        throw normalizeFinalError(err);
+      }
+
+      if (isLastAttempt) {
+        break;
+      }
+
+      if (status === 404) {
+        // Immediate switch to fallback model on 404
+        continue;
+      }
+
+      if (isRetryableError(err)) {
+        const delayMs = computeBackoffWithJitter(attemptIdx + 1, cfg);
+        callbacks.onStatus?.({
+          message: 'Kurzer Ausweichversuch...',
+          model: plan[attemptIdx + 1],
+          attempt: attemptIdx + 1,
+        });
+        await sleepWithAbort(delayMs, signal);
+        continue;
+      }
+
+      throw normalizeFinalError(err);
+    }
+  }
+
+  throw normalizeFinalError(lastError);
+}
+
+/**
+ * Non-streaming chat endpoint (uses same bounded routing, backoff & timeouts).
+ */
+export async function processChat(
+  payload: ChatRequestPayload,
+  signal?: AbortSignal
+): Promise<ChatResponsePayload> {
+  return processChatStream(payload, { onDelta: () => {} }, signal);
+}
+
+/**
+ * Post-drive session evaluation using structured JSON via Interactions API,
+ * with the same bounded model chain, backoff + jitter, and hard timeout.
+ */
+export async function processEvaluation(
+  payload: EvaluationRequestPayload,
+  signal?: AbortSignal
+): Promise<EvaluationResponsePayload> {
+  const ai = getAiClient();
+  const cfg = getModelRoutingConfig();
+  const plan = buildAttemptPlan(cfg);
   const { messages, level, topic, durationMinutes } = payload;
 
   const conversationText = messages
     .map((m) => `${m.role === 'user' ? 'Learner' : 'Coach'}: ${m.content}`)
     .join('\n');
 
-  const systemInstruction = `You are a certified senior English as a Second Language (ESL) examiner and pedagogical coach.
-Analyze the following drive conversation transcript between an ESL Learner and Coach.
-Target CEFR Level: ${level}
-Topic: ${topic}
-Session duration: ${durationMinutes} minutes.
+  const systemInstruction = `You are a certified ESL examiner. Evaluate the Learner's English at CEFR ${level} on topic "${topic}" (${durationMinutes} min).
+Return scores (0-100) for grammarScore, vocabScore, fluencyScore, overallScore; a concise encouraging German feedbackSummary (2 paragraphs); 2-4 corrections with German explanationDe; and 3-5 useful vocabularyHarvest items.`;
 
-Carefully evaluate the Learner's English:
-1. Grammar Score (0-100%): Precision of tenses, word order, subject-verb agreement, prepositions.
-2. Vocabulary Variety Score (0-100%): Richness, idiomatic phrases, topic-specific vocabulary suited for ${level}.
-3. Fluency & Expression Score (0-100%): Sentence flow, conversational cohesion, responsiveness, natural phrasing.
-4. Overall Score (0-100%): Weighted holistic evaluation.
-5. Feedback Summary (in German): An encouraging, constructive 2-3 paragraph breakdown with clear praise and high-leverage areas for improvement.
-6. Corrections List: Identify actual mistakes made by the Learner. If the learner made few or no mistakes, provide 2-3 natural phrasing upgrades ("Better way / Native phrasing"). For each, provide what they said, the improved/correct sentence, and a concise German explanation.
-7. Vocabulary Harvest: 3 to 5 high-value words or idioms used in or directly relevant to the conversation, with their German translation, CEFR level tag, and an illustrative example sentence.`;
-
-  const evalParams = {
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          {
-            text: `Here is the conversation transcript to analyze:\n\n${conversationText || 'Learner had a brief greeting conversation.'}`,
+  const evaluationSchema = {
+    type: 'object',
+    properties: {
+      grammarScore: { type: 'integer' },
+      vocabScore: { type: 'integer' },
+      fluencyScore: { type: 'integer' },
+      overallScore: { type: 'integer' },
+      feedbackSummary: { type: 'string' },
+      corrections: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            userSaid: { type: 'string' },
+            betterWay: { type: 'string' },
+            explanationDe: { type: 'string' },
           },
-        ],
-      },
-    ],
-    config: {
-      systemInstruction,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          grammarScore: { type: Type.INTEGER },
-          vocabScore: { type: Type.INTEGER },
-          fluencyScore: { type: Type.INTEGER },
-          overallScore: { type: Type.INTEGER },
-          feedbackSummary: { type: Type.STRING },
-          corrections: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                userSaid: { type: Type.STRING },
-                betterWay: { type: Type.STRING },
-                explanationDe: { type: Type.STRING },
-              },
-              required: ['userSaid', 'betterWay', 'explanationDe'],
-            },
-          },
-          vocabularyHarvest: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                english: { type: Type.STRING },
-                german: { type: Type.STRING },
-                exampleSentence: { type: Type.STRING },
-                cefrLevel: { type: Type.STRING },
-              },
-              required: ['english', 'german', 'exampleSentence', 'cefrLevel'],
-            },
-          },
+          required: ['userSaid', 'betterWay', 'explanationDe'],
         },
-        required: [
-          'grammarScore',
-          'vocabScore',
-          'fluencyScore',
-          'overallScore',
-          'feedbackSummary',
-          'corrections',
-          'vocabularyHarvest',
-        ],
+      },
+      vocabularyHarvest: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            english: { type: 'string' },
+            german: { type: 'string' },
+            exampleSentence: { type: 'string' },
+            cefrLevel: { type: 'string' },
+          },
+          required: ['english', 'german', 'exampleSentence', 'cefrLevel'],
+        },
       },
     },
+    required: [
+      'grammarScore',
+      'vocabScore',
+      'fluencyScore',
+      'overallScore',
+      'feedbackSummary',
+      'corrections',
+      'vocabularyHarvest',
+    ],
   };
 
-  const response = await executeWithRetry(() =>
-    ai.models.generateContent({
-      ...evalParams,
-      model: 'gemini-3.8-flash',
-    })
-  );
+  let lastError: any = null;
 
-  const rawText = response.text;
-  if (!rawText) {
-    throw new Error('Gemini API hat keine Auswertung geliefert.');
+  for (let attemptIdx = 0; attemptIdx < plan.length; attemptIdx++) {
+    const model = plan[attemptIdx];
+    try {
+      const interaction = await withAttemptTimeout(
+        (attemptSignal) =>
+          ai.interactions.create(
+            {
+              model,
+              input: `Transcript:\n${conversationText || 'Learner had a brief greeting conversation.'}`,
+              system_instruction: systemInstruction,
+              generation_config: {
+                thinking_level: 'minimal',
+              },
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: evaluationSchema,
+              },
+              store: false,
+            },
+            {
+              signal: attemptSignal,
+              timeout: cfg.evalAttemptTimeoutMs,
+            }
+          ),
+        cfg.evalAttemptTimeoutMs,
+        signal
+      );
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        throw new GeminiServiceError('Keine Auswertung vom Modell erhalten.', {
+          status: 503,
+          code: 'OVERLOADED',
+          retryable: true,
+        });
+      }
+
+      return JSON.parse(rawText) as EvaluationResponsePayload;
+    } catch (err: any) {
+      lastError = err;
+      if (signal?.aborted || err?.code === 'ABORTED') {
+        throw normalizeFinalError(err);
+      }
+
+      const status = extractStatusCode(err);
+      const isLastAttempt = attemptIdx >= plan.length - 1;
+
+      if (status === 400 || status === 401 || status === 403) {
+        throw normalizeFinalError(err);
+      }
+      if (isLastAttempt) break;
+      if (status === 404) continue;
+
+      if (isRetryableError(err)) {
+        const delayMs = computeBackoffWithJitter(attemptIdx + 1, cfg);
+        await sleepWithAbort(delayMs, signal);
+        continue;
+      }
+
+      throw normalizeFinalError(err);
+    }
   }
-  return JSON.parse(rawText) as EvaluationResponsePayload;
+
+  throw normalizeFinalError(lastError);
 }

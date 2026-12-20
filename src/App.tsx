@@ -32,6 +32,10 @@ export default function App() {
   const [evaluationReport, setEvaluationReport] = useState<SessionReport | null>(null);
   const [isEvaluating, setIsEvaluating] = useState<boolean>(false);
   const [evalError, setEvalError] = useState<string | null>(null);
+  const lastEvalPayloadRef = React.useRef<{
+    messages: ConversationMessage[];
+    durationMinutes: number;
+  } | null>(null);
 
   // App Update Hook
   const {
@@ -66,6 +70,7 @@ export default function App() {
     messages: ConversationMessage[],
     durationMinutes: number
   ) => {
+    lastEvalPayloadRef.current = { messages, durationMinutes };
     setIsEvaluating(true);
     setCurrentTab('setup'); // Reset base tab behind modal
 
@@ -127,7 +132,7 @@ export default function App() {
       setEvaluationReport(newReport);
     } catch (err: any) {
       console.error('Failed to evaluate session with Gemini:', err);
-      setEvalError(err.message || String(err));
+      setEvalError(err.message || 'Modell vorübergehend ausgelastet – erneut versuchen');
     } finally {
       setIsEvaluating(false);
     }
@@ -180,6 +185,14 @@ export default function App() {
           report={evaluationReport}
           isLoading={isEvaluating}
           errorMessage={evalError}
+          onRetry={() => {
+            if (lastEvalPayloadRef.current) {
+              handleFinishSession(
+                lastEvalPayloadRef.current.messages,
+                lastEvalPayloadRef.current.durationMinutes
+              );
+            }
+          }}
           onGoToDashboard={() => {
             setEvaluationReport(null);
             setEvalError(null);

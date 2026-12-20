@@ -20,14 +20,47 @@ export interface VoiceCommandDetection {
   cleanTranscript: string;
 }
 
+export interface RecognitionCallbacks {
+  onInterim: (text: string) => void;
+  onFinal: (text: string) => void;
+  onStateChange: (isListening: boolean) => void;
+  onError: (error: string) => void;
+  onBargeIn?: () => void;
+}
+
+export interface SpeakOptions {
+  voiceURI?: string | null;
+  rate?: number;
+  lang?: string;
+  onStart?: () => void;
+  onEnd?: () => void;
+  onError?: (err: any) => void;
+}
+
+interface QueuedChunk {
+  text: string;
+  options: SpeakOptions;
+}
+
 class SpeechService {
   private recognition: any = null;
+  private recognitionCallbacks: RecognitionCallbacks | null = null;
   private isRecognitionActive: boolean = false;
   private isSpeaking: boolean = false;
   private currentUtterance: SpeechSynthesisUtterance | null = null;
   private isIntentionalAbort: boolean = false;
   private autoListenEnabled: boolean = true;
-  private restartTimeout: any = null;
+  private restartTimeout: ReturnType<typeof setTimeout> | null = null;
+
+  // Ready-State & Streaming Speech Queue
+  private isAudioReady: boolean = false;
+  private readyPromise: Promise<void> | null = null;
+  private speechQueue: QueuedChunk[] = [];
+  private streamActive: boolean = false;
+  private streamSessionId: number = 0;
+  private onStreamPlaybackStart?: () => void;
+  private onStreamPlaybackEnd?: () => void;
+  private hasNotifiedStreamStart: boolean = false;
 
   public isSpeechRecognitionSupported(): boolean {
     return typeof window !== 'undefined' && Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
@@ -37,8 +70,57 @@ class SpeechService {
     return typeof window !== 'undefined' && 'speechSynthesis' in window;
   }
 
+  public isReady(): boolean {
+    return this.isAudioReady;
+  }
+
   public setAutoListen(enabled: boolean) {
     this.autoListenEnabled = enabled;
+  }
+
+  /**
+   * Ensures TTS voices are loaded before streaming chunks start playing.
+   * Resolves within max 350ms so browsers without onvoiceschanged never block.
+   */
+  public ensureAudioReady(): Promise<void> {
+    if (this.isAudioReady) return Promise.resolve();
+    if (!this.isSpeechSynthesisSupported()) {
+      this.isAudioReady = true;
+      return Promise.resolve();
+    }
+    if (this.readyPromise) return this.readyPromise;
+
+    this.readyPromise = new Promise<void>((resolve) => {
+      let resolved = false;
+      const markReady = () => {
+        if (resolved) return;
+        resolved = true;
+        this.isAudioReady = true;
+        resolve();
+        // Flush any streaming chunks buffered while audio was initializing
+        if (this.speechQueue.length > 0 && !this.isSpeaking) {
+          this.drainNextChunk(this.streamSessionId);
+        }
+      };
+
+      const voices = window.speechSynthesis.getVoices();
+      if (voices.length > 0) {
+        markReady();
+        return;
+      }
+
+      const prevHandler = window.speechSynthesis.onvoiceschanged;
+      window.speechSynthesis.onvoiceschanged = (ev) => {
+        if (typeof prevHandler === 'function') {
+          prevHandler.call(window.speechSynthesis, ev);
+        }
+        markReady();
+      };
+
+      setTimeout(markReady, 350);
+    });
+
+    return this.readyPromise;
   }
 
   public async getAvailableVoices(): Promise<SpeechSynthesisVoice[]> {
@@ -74,7 +156,6 @@ class SpeechService {
   public detectVoiceCommand(transcript: string): VoiceCommandDetection | null {
     const text = transcript.toLowerCase().trim();
 
-    // Slower
     const slowerMatch = /(sprich\s+langsamer|langsamer\s+bitte|langsamer|speak\s+slower|slow\s+down|a\s+bit\s+slower)/i;
     if (slowerMatch.test(text)) {
       return {
@@ -84,7 +165,6 @@ class SpeechService {
       };
     }
 
-    // Faster
     const fasterMatch = /(sprich\s+schneller|schneller\s+bitte|schneller|speak\s+faster|speed\s+up|a\s+bit\s+faster)/i;
     if (fasterMatch.test(text)) {
       return {
@@ -94,7 +174,6 @@ class SpeechService {
       };
     }
 
-    // Repeat
     const repeatMatch = /(wiederhole\s+das|wiederholen|noch\s+einmal|sag\s+das\s+nochmal|repeat\s+that|say\s+again|repeat\s+please|one\s+more\s+time)/i;
     if (repeatMatch.test(text)) {
       return {
@@ -104,7 +183,6 @@ class SpeechService {
       };
     }
 
-    // Translate
     const translateMatch = /(übersetze\s+das|was\s+heißt\s+das|auf\s+deutsch|translate\s+to\s+german|translate\s+that|translate\s+please)/i;
     if (translateMatch.test(text)) {
       return {
@@ -114,7 +192,6 @@ class SpeechService {
       };
     }
 
-    // Change topic
     const topicMatch = /(neues\s+thema|thema\s+wechseln|anderes\s+thema|change\s+topic|switch\s+topic|next\s+topic)/i;
     if (topicMatch.test(text)) {
       return {
@@ -124,7 +201,6 @@ class SpeechService {
       };
     }
 
-    // Finish session
     const finishMatch = /(fahrt\s+beenden|gespräch\s+beenden|training\s+beenden|stop\s+training|finish\s+session|end\s+conversation)/i;
     if (finishMatch.test(text)) {
       return {
@@ -144,16 +220,24 @@ class SpeechService {
     );
   }
 
-  public initRecognition(callbacks: {
-    onInterim: (text: string) => void;
-    onFinal: (text: string) => void;
-    onStateChange: (isListening: boolean) => void;
-    onError: (error: string) => void;
-    onBargeIn?: () => void;
-  }) {
+  /**
+   * Allows React components to keep callbacks fresh without tearing down SpeechRecognition.
+   */
+  public updateRecognitionCallbacks(callbacks: RecognitionCallbacks): void {
+    this.recognitionCallbacks = callbacks;
+  }
+
+  public initRecognition(callbacks: RecognitionCallbacks) {
+    this.recognitionCallbacks = callbacks;
+
     if (!this.isSpeechRecognitionSupported()) {
       callbacks.onError('Web SpeechRecognition wird von diesem Browser leider nicht unterstützt.');
       return;
+    }
+
+    // Tear down any previous instance cleanly
+    if (this.recognition) {
+      this.abortListening();
     }
 
     const SpeechRecClass = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -165,24 +249,21 @@ class SpeechService {
     this.recognition.onstart = () => {
       this.isRecognitionActive = true;
       this.isIntentionalAbort = false;
-      callbacks.onStateChange(true);
+      this.recognitionCallbacks?.onStateChange(true);
     };
 
-    // Barge-in: immediately cancel AI speech if user starts speaking
+    // Barge-in: immediately cancel AI speech & stream queue if user starts speaking
     this.recognition.onspeechstart = () => {
       if (this.isSpeakingAudio()) {
-        console.log('Barge-in detected via onspeechstart – cancelling TTS');
         this.cancelSpeech();
-        callbacks.onBargeIn?.();
+        this.recognitionCallbacks?.onBargeIn?.();
       }
     };
 
     this.recognition.onresult = (event: any) => {
-      // Barge-in on recognized text while TTS is active
       if (this.isSpeakingAudio()) {
-        console.log('Barge-in detected via onresult – cancelling TTS');
         this.cancelSpeech();
-        callbacks.onBargeIn?.();
+        this.recognitionCallbacks?.onBargeIn?.();
       }
 
       let interim = '';
@@ -198,10 +279,10 @@ class SpeechService {
       }
 
       if (interim) {
-        callbacks.onInterim(interim);
+        this.recognitionCallbacks?.onInterim(interim);
       }
       if (final) {
-        callbacks.onFinal(final.trim());
+        this.recognitionCallbacks?.onFinal(final.trim());
       }
     };
 
@@ -213,15 +294,16 @@ class SpeechService {
         return;
       }
       console.warn('Speech recognition event error:', event.error);
-      callbacks.onError(event.error);
+      this.recognitionCallbacks?.onError(event.error);
     };
 
     this.recognition.onend = () => {
       this.isRecognitionActive = false;
-      callbacks.onStateChange(false);
+      this.recognitionCallbacks?.onStateChange(false);
       // Auto-restart if listening should stay active
       if (!this.isIntentionalAbort && this.autoListenEnabled && !this.isSpeakingAudio()) {
-        setTimeout(() => {
+        if (this.restartTimeout) clearTimeout(this.restartTimeout);
+        this.restartTimeout = setTimeout(() => {
           this.startListening();
         }, 300);
       }
@@ -236,13 +318,12 @@ class SpeechService {
       try {
         this.isIntentionalAbort = false;
         this.recognition.start();
-      } catch (e) {
-        // Recognition might already be running
+      } catch {
+        // Recognition might already be transitioning
       }
     }
   }
 
-  // Strict separation: Abort mic capture immediately before audio output
   public abortListening(): void {
     if (this.restartTimeout) {
       clearTimeout(this.restartTimeout);
@@ -252,10 +333,10 @@ class SpeechService {
       this.isIntentionalAbort = true;
       try {
         this.recognition.abort();
-      } catch (e) {
+      } catch {
         try {
           this.recognition.stop();
-        } catch (stopErr) {
+        } catch {
           // Ignore
         }
       }
@@ -268,6 +349,18 @@ class SpeechService {
   }
 
   public cancelSpeech(): void {
+    this.streamSessionId += 1;
+    this.speechQueue = [];
+    this.streamActive = false;
+    this.hasNotifiedStreamStart = false;
+    this.onStreamPlaybackStart = undefined;
+    this.onStreamPlaybackEnd = undefined;
+
+    if (this.restartTimeout) {
+      clearTimeout(this.restartTimeout);
+      this.restartTimeout = null;
+    }
+
     if (this.isSpeechSynthesisSupported()) {
       window.speechSynthesis.cancel();
       this.isSpeaking = false;
@@ -275,102 +368,227 @@ class SpeechService {
     }
   }
 
-  public speak(
+  private pickVoice(voiceURI?: string | null, lang?: string): SpeechSynthesisVoice | null {
+    const voices = window.speechSynthesis.getVoices();
+    if (voiceURI) {
+      const selected = voices.find((v) => v.voiceURI === voiceURI);
+      if (selected) return selected;
+    }
+    if (lang && lang.startsWith('de')) {
+      return voices.find((v) => v.lang.startsWith('de')) || null;
+    }
+    return (
+      voices.find(
+        (v) =>
+          (v.lang === 'en-US' || v.lang === 'en-GB') &&
+          (v.name.includes('Google') ||
+            v.name.includes('Natural') ||
+            v.name.includes('Samantha') ||
+            v.name.includes('Daniel') ||
+            v.name.includes('Siri'))
+      ) ||
+      voices.find((v) => v.lang === 'en-US' || v.lang === 'en-GB') ||
+      voices.find((v) => v.lang.startsWith('en')) ||
+      null
+    );
+  }
+
+  /**
+   * Begins a streaming playback session. Chunks are buffered until ensureAudioReady()
+   * has reached Ready-State, then played sequentially without cutting off mid-sentence.
+   */
+  public beginStreamSession(callbacks: {
+    onPlaybackStart?: () => void;
+    onPlaybackEnd?: () => void;
+  }): number {
+    this.cancelSpeech();
+    this.streamActive = true;
+    this.hasNotifiedStreamStart = false;
+    this.onStreamPlaybackStart = callbacks.onPlaybackStart;
+    this.onStreamPlaybackEnd = callbacks.onPlaybackEnd;
+    this.ensureAudioReady();
+    return this.streamSessionId;
+  }
+
+  /**
+   * Enqueues a streamed sentence chunk. Plays only once Audio Ready-State is achieved.
+   */
+  public enqueueStreamChunk(
+    sessionId: number,
     text: string,
-    options: {
-      voiceURI?: string | null;
-      rate?: number;
-      lang?: string;
-      onStart?: () => void;
-      onEnd?: () => void;
-      onError?: (err: any) => void;
-    } = {}
+    options: Pick<SpeakOptions, 'voiceURI' | 'rate' | 'lang'> = {}
   ): void {
+    if (sessionId !== this.streamSessionId) return;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
+    if (!this.isSpeechSynthesisSupported()) return;
+
+    this.speechQueue.push({ text: trimmed, options });
+
+    // Only play once Ready-State is confirmed
+    if (this.isAudioReady && !this.isSpeaking) {
+      this.drainNextChunk(sessionId);
+    }
+  }
+
+  /**
+   * Signals that no more streamed text chunks will arrive for this turn.
+   */
+  public endStreamSession(sessionId: number): void {
+    if (sessionId !== this.streamSessionId) return;
+    this.streamActive = false;
+
+    if (!this.isSpeaking && this.speechQueue.length === 0) {
+      this.finishStreamPlayback(sessionId);
+    }
+  }
+
+  private finishStreamPlayback(sessionId: number): void {
+    if (sessionId !== this.streamSessionId) return;
+    const onEnd = this.onStreamPlaybackEnd;
+    this.onStreamPlaybackStart = undefined;
+    this.onStreamPlaybackEnd = undefined;
+    this.hasNotifiedStreamStart = false;
+    onEnd?.();
+
+    if (this.restartTimeout) clearTimeout(this.restartTimeout);
+    this.restartTimeout = setTimeout(() => {
+      if (!this.isSpeaking && this.autoListenEnabled) {
+        this.startListening();
+      }
+    }, 350);
+  }
+
+  private drainNextChunk(sessionId: number): void {
+    if (sessionId !== this.streamSessionId) return;
+    if (!this.isAudioReady) return;
+
+    const next = this.speechQueue.shift();
+    if (!next) {
+      this.isSpeaking = false;
+      this.currentUtterance = null;
+      if (!this.streamActive) {
+        this.finishStreamPlayback(sessionId);
+      }
+      return;
+    }
+
+    // Abort mic right before the first spoken chunk of this turn begins
+    if (!this.hasNotifiedStreamStart) {
+      this.abortListening();
+      window.speechSynthesis.cancel();
+    }
+
+    const utterance = new SpeechSynthesisUtterance(next.text);
+    this.currentUtterance = utterance;
+    utterance.rate = Math.max(0.6, Math.min(1.4, next.options.rate ?? 1.0));
+    utterance.pitch = 1.0;
+    utterance.lang = next.options.lang || 'en-US';
+
+    const voice = this.pickVoice(next.options.voiceURI, utterance.lang);
+    if (voice) utterance.voice = voice;
+
+    this.isSpeaking = true;
+
+    utterance.onstart = () => {
+      if (sessionId !== this.streamSessionId) return;
+      this.isSpeaking = true;
+      if (!this.hasNotifiedStreamStart) {
+        this.hasNotifiedStreamStart = true;
+        this.onStreamPlaybackStart?.();
+
+        // Allow hands-free barge-in shortly after TTS begins
+        if (this.restartTimeout) clearTimeout(this.restartTimeout);
+        this.restartTimeout = setTimeout(() => {
+          if (sessionId === this.streamSessionId && this.isSpeaking && this.autoListenEnabled) {
+            this.startListening(true);
+          }
+        }, 350);
+      }
+    };
+
+    const advance = () => {
+      if (sessionId !== this.streamSessionId) return;
+      this.isSpeaking = false;
+      this.currentUtterance = null;
+      this.drainNextChunk(sessionId);
+    };
+
+    utterance.onend = advance;
+    utterance.onerror = (e) => {
+      console.warn('Speech synthesis chunk warning:', e);
+      advance();
+    };
+
+    window.speechSynthesis.speak(utterance);
+  }
+
+  /**
+   * Single-shot speak for voice commands, translations, and vocabulary playback.
+   */
+  public speak(text: string, options: SpeakOptions = {}): void {
     if (!this.isSpeechSynthesisSupported()) {
       options.onEnd?.();
       return;
     }
 
-    // 1. Zwingende Mikrofon- und Lautsprecher-Trennung:
-    // Stoppe / breche das Mikrofon SOFORT ab, BEVOR die Sprachausgabe startet
-    this.abortListening();
+    const runSpeak = () => {
+      this.abortListening();
+      this.cancelSpeech();
 
-    // 2. Vor jedem neuen Sprechen muss window.speechSynthesis.cancel() aufgerufen werden
-    this.cancelSpeech();
+      const utterance = new SpeechSynthesisUtterance(text);
+      this.currentUtterance = utterance;
+      utterance.rate = Math.max(0.6, Math.min(1.4, options.rate ?? 1.0));
+      utterance.pitch = 1.0;
+      utterance.lang = options.lang || 'en-US';
 
-    const utterance = new SpeechSynthesisUtterance(text);
-    this.currentUtterance = utterance;
+      const voice = this.pickVoice(options.voiceURI, utterance.lang);
+      if (voice) utterance.voice = voice;
 
-    const rate = options.rate ?? 1.0;
-    utterance.rate = Math.max(0.6, Math.min(1.4, rate));
-    utterance.pitch = 1.0;
-    utterance.lang = options.lang || 'en-US';
+      utterance.onstart = () => {
+        this.isSpeaking = true;
+        options.onStart?.();
 
-    const voices = window.speechSynthesis.getVoices();
-    if (options.voiceURI) {
-      const selected = voices.find((v) => v.voiceURI === options.voiceURI);
-      if (selected) {
-        utterance.voice = selected;
-      }
+        if (this.restartTimeout) clearTimeout(this.restartTimeout);
+        this.restartTimeout = setTimeout(() => {
+          if (this.isSpeaking && this.autoListenEnabled) {
+            this.startListening(true);
+          }
+        }, 350);
+      };
+
+      const done = (isErr = false, err?: any) => {
+        this.isSpeaking = false;
+        this.currentUtterance = null;
+        if (isErr) {
+          options.onError?.(err);
+        } else {
+          options.onEnd?.();
+        }
+
+        if (this.restartTimeout) clearTimeout(this.restartTimeout);
+        this.restartTimeout = setTimeout(() => {
+          if (!this.isSpeaking && this.autoListenEnabled) {
+            this.startListening();
+          }
+        }, 350);
+      };
+
+      utterance.onend = () => done(false);
+      utterance.onerror = (e) => {
+        console.warn('Speech synthesis error:', e);
+        done(true, e);
+      };
+
+      window.speechSynthesis.speak(utterance);
+    };
+
+    if (this.isAudioReady) {
+      runSpeak();
     } else {
-      // Pick clean installed native English voices (en-US or en-GB)
-      const enVoice =
-        voices.find((v) => (v.lang === 'en-US' || v.lang === 'en-GB') && (v.name.includes('Google') || v.name.includes('Natural') || v.name.includes('Samantha') || v.name.includes('Daniel') || v.name.includes('Siri'))) ||
-        voices.find((v) => v.lang === 'en-US' || v.lang === 'en-GB') ||
-        voices.find((v) => v.lang.startsWith('en'));
-      if (enVoice) {
-        utterance.voice = enVoice;
-      }
+      this.ensureAudioReady().then(runSpeak);
     }
-
-    utterance.onstart = () => {
-      this.isSpeaking = true;
-      options.onStart?.();
-
-      // Start recognition with small delay so the user can barge-in by speaking aloud
-      if (this.restartTimeout) {
-        clearTimeout(this.restartTimeout);
-      }
-      this.restartTimeout = setTimeout(() => {
-        if (this.isSpeaking && this.autoListenEnabled) {
-          this.startListening(true);
-        }
-      }, 300);
-    };
-
-    utterance.onend = () => {
-      this.isSpeaking = false;
-      this.currentUtterance = null;
-      options.onEnd?.();
-
-      // 400ms Verzögerung vor dem Neustart des Mikrofons
-      if (this.restartTimeout) {
-        clearTimeout(this.restartTimeout);
-      }
-      this.restartTimeout = setTimeout(() => {
-        if (!this.isSpeaking && this.autoListenEnabled) {
-          this.startListening();
-        }
-      }, 400);
-    };
-
-    utterance.onerror = (e) => {
-      this.isSpeaking = false;
-      this.currentUtterance = null;
-      console.warn('Speech synthesis error:', e);
-      options.onError?.(e);
-
-      if (this.restartTimeout) {
-        clearTimeout(this.restartTimeout);
-      }
-      this.restartTimeout = setTimeout(() => {
-        if (!this.isSpeaking && this.autoListenEnabled) {
-          this.startListening();
-        }
-      }, 400);
-    };
-
-    window.speechSynthesis.speak(utterance);
   }
 }
 

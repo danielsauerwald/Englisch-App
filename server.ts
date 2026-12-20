@@ -3,7 +3,12 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
-import { processChat, processEvaluation } from './src/server/geminiService.ts';
+import {
+  GeminiServiceError,
+  processChat,
+  processChatStream,
+  processEvaluation,
+} from './src/server/geminiService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,34 +18,112 @@ async function startServer() {
   const port = parseInt(process.env.PORT || '3000', 10);
   const isDev = process.env.NODE_ENV !== 'production';
 
-  app.use(express.json());
+  app.use(express.json({ limit: '1mb' }));
 
   // API Endpoints
-  app.get('/api/version', (req, res) => {
+  app.get('/api/version', (_req, res) => {
     res.json({
-      version: '1.0.0',
-      buildTime: '2026-10-20T12:00:00Z',
+      version: '1.1.0',
+      buildTime: new Date().toISOString(),
       name: 'DriveEnglish Car Mode',
     });
   });
 
-  app.post('/api/chat', async (req, res) => {
+  // Low-latency SSE streaming chat endpoint
+  app.post('/api/chat/stream', async (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const controller = new AbortController();
+    let closed = false;
+
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        closed = true;
+        controller.abort();
+      }
+    });
+
+    const sendEvent = (eventName: string, data: unknown) => {
+      if (closed || res.writableEnded) return;
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
     try {
-      const result = await processChat(req.body);
-      res.json(result);
+      const result = await processChatStream(
+        req.body,
+        {
+          onStatus: (status) => sendEvent('status', status),
+          onDelta: (text) => sendEvent('delta', { text }),
+        },
+        controller.signal
+      );
+      sendEvent('done', result);
     } catch (error: any) {
-      console.error('Chat error:', error);
-      res.status(500).json({ error: error?.message || 'Chat processing error' });
+      if (!closed && error?.code !== 'ABORTED') {
+        const status = error instanceof GeminiServiceError ? error.status : 500;
+        const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
+        const retryable = error instanceof GeminiServiceError ? error.retryable : true;
+        sendEvent('error', {
+          status,
+          code,
+          retryable,
+          message: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
+        });
+      }
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 
-  app.post('/api/evaluate', async (req, res) => {
+  // Standard JSON chat endpoint (fallback / compatibility)
+  app.post('/api/chat', async (req, res) => {
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
     try {
-      const result = await processEvaluation(req.body);
+      const result = await processChat(req.body, controller.signal);
       res.json(result);
     } catch (error: any) {
-      console.error('Evaluate error:', error);
-      res.status(500).json({ error: error?.message || 'Evaluation processing error' });
+      if (res.writableEnded) return;
+      const status = error instanceof GeminiServiceError ? error.status : 500;
+      const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
+      const retryable = error instanceof GeminiServiceError ? error.retryable : true;
+      res.status(status).json({
+        error: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
+        code,
+        retryable,
+      });
+    }
+  });
+
+  // Post-drive session evaluation endpoint
+  app.post('/api/evaluate', async (req, res) => {
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    try {
+      const result = await processEvaluation(req.body, controller.signal);
+      res.json(result);
+    } catch (error: any) {
+      if (res.writableEnded) return;
+      const status = error instanceof GeminiServiceError ? error.status : 500;
+      const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
+      const retryable = error instanceof GeminiServiceError ? error.retryable : true;
+      res.status(status).json({
+        error: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
+        code,
+        retryable,
+      });
     }
   });
 
@@ -57,7 +140,7 @@ async function startServer() {
   } else {
     const distDir = path.join(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('*', (req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

@@ -13,6 +13,7 @@ export interface ChatResponse {
   detectedCommand?: string;
   commandAcknowledgement?: string;
   suggestedFollowUp?: string;
+  modelUsed?: string;
 }
 
 export interface EvaluationResponse {
@@ -34,164 +35,146 @@ export interface EvaluationResponse {
   }>;
 }
 
-/**
- * Ordered list of candidate models.
- * Automatically tries next model on overload or deprecation.
- */
-const CANDIDATE_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.0-flash',
-  'gemini-1.5-flash',
-  'gemini-3.8-flash',
-  'gemini-flash-latest',
-];
+export type ClientErrorCode = 'OVERLOADED' | 'TIMEOUT' | 'AUTH' | 'ABORTED' | 'NETWORK' | 'UNKNOWN';
 
-function getApiKey(): string {
-  const key =
-    (import.meta as any).env?.VITE_GEMINI_API_KEY ||
-    (import.meta as any).env?.GEMINI_API_KEY ||
-    '';
-  if (!key || key.trim() === '' || key === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'VITE_GEMINI_API_KEY ist nicht hinterlegt. Bitte trage deinen Google Gemini API-Schlüssel in die Umgebung ein.'
-    );
+export class GeminiClientError extends Error {
+  public readonly code: ClientErrorCode;
+  public readonly retryable: boolean;
+
+  constructor(message: string, code: ClientErrorCode = 'UNKNOWN', retryable = true) {
+    super(message);
+    this.name = 'GeminiClientError';
+    this.code = code;
+    this.retryable = retryable;
   }
-  return key.trim();
+}
+
+const DEFAULT_OVERLOAD_MESSAGE = 'Modell vorübergehend ausgelastet – erneut versuchen';
+
+/**
+ * Hard client-side timeouts to guarantee UI never hangs on "Starting conversation..." or "Überlegt...".
+ */
+const CLIENT_CONNECT_TIMEOUT_MS = 11000;
+const CLIENT_TOTAL_TURN_TIMEOUT_MS = 22000;
+const CLIENT_EVAL_TIMEOUT_MS = 26000;
+
+function createLinkedController(
+  externalSignal?: AbortSignal,
+  timeoutMs?: number
+): {
+  controller: AbortController;
+  isTimedOut: () => boolean;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  if (typeof timeoutMs === 'number' && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
+  return {
+    controller,
+    isTimedOut: () => timedOut,
+    cleanup: () => {
+      if (timer) clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    },
+  };
 }
 
 /**
- * Check if the error indicates temporary capacity constraints / rate limits
+ * Splits incoming streamed text into complete spoken English sentences
+ * while holding back any trailing "[DE]" / "[TIP]" section markers.
  */
-function isOverloadError(status: number, message: string): boolean {
-  if (status === 429 || status === 503 || status === 533 || status === 504) {
-    return true;
-  }
-  const lower = (message || '').toLowerCase();
-  return (
-    lower.includes('high demand') ||
-    lower.includes('spikes in demand') ||
-    lower.includes('resource_exhausted') ||
-    lower.includes('unavailable') ||
-    lower.includes('overload') ||
-    lower.includes('rate limit') ||
-    lower.includes('try again later') ||
-    lower.includes('503') ||
-    lower.includes('533') ||
-    lower.includes('429')
-  );
-}
+class EnglishStreamSentenceExtractor {
+  private rawBuffer = '';
+  private emittedUpTo = 0;
+  private reachedMetaSection = false;
 
-/**
- * Robust Google Gemini REST caller with automatic model fallback and 2-second overload retry
- */
-async function callGeminiRestApi(
-  bodyPayload: any,
-  onStatusUpdate?: (statusText: string) => void
-): Promise<string> {
-  const apiKey = getApiKey();
-  let lastError: Error | null = null;
-  const maxPasses = 2;
+  public push(chunk: string): { partialEnglish: string; completeSentences: string[] } {
+    this.rawBuffer += chunk;
 
-  for (let pass = 1; pass <= maxPasses; pass++) {
-    for (let i = 0; i < CANDIDATE_MODELS.length; i++) {
-      const model = CANDIDATE_MODELS[i];
-      const nextModel = CANDIDATE_MODELS[i + 1] || CANDIDATE_MODELS[0];
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
-        apiKey
-      )}`;
+    const deIdx = this.rawBuffer.indexOf('[DE]');
+    const tipIdx = this.rawBuffer.indexOf('[TIP]');
+    const markers = [deIdx, tipIdx].filter((i) => i !== -1);
 
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(bodyPayload),
-        });
-
-        if (res.ok) {
-          const json = await res.json();
-          const candidateText = json.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (!candidateText) {
-            throw new Error(`Modell ${model} hat eine leere Antwort geliefert.`);
-          }
-          return candidateText;
-        }
-
-        const errData = await res.json().catch(() => null);
-        const serverMessage =
-          errData?.error?.message ||
-          `Gemini API Fehler ${res.status}: ${res.statusText || 'Verbindung fehlgeschlagen'}`;
-
-        // 404: Model not available/deprecated for this account -> Switch immediately to next model
-        if (res.status === 404) {
-          console.warn(`Modell ${model} nicht verfügbar (404), wechsle zu ${nextModel}...`);
-          lastError = new Error(serverMessage);
-          continue;
-        }
-
-        // Overload error (429, 503, 533, High Demand, etc.) -> Wait 2 seconds and switch model
-        if (isOverloadError(res.status, serverMessage)) {
-          const notice = `Modell ${model} ausgelastet (${res.status}). Wechsle zu ${nextModel} (Retry in 2s)...`;
-          console.warn(notice);
-          onStatusUpdate?.(notice);
-          lastError = new Error(`Modell ${model} ausgelastet: ${serverMessage}`);
-
-          // Automatic 2-second retry wait
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-          continue;
-        }
-
-        // If it's another non-overload error (e.g. 400 Invalid Argument or 403 Key Invalid), rethrow immediately
-        if (res.status === 400 || res.status === 401 || res.status === 403) {
-          throw new Error(serverMessage);
-        }
-
-        lastError = new Error(serverMessage);
-      } catch (err: any) {
-        lastError = err;
-        const msg = err?.message || String(err);
-
-        // If API key is wrong, don't waste time retrying
-        if (msg.includes('API_KEY_INVALID') || msg.includes('API key not valid')) {
-          throw err;
-        }
-
-        if (isOverloadError(0, msg)) {
-          const notice = `Netzwerk/Auslastung bei ${model}. Wechsle zu ${nextModel} (Retry in 2s)...`;
-          console.warn(notice);
-          onStatusUpdate?.(notice);
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-          continue;
-        }
-
-        // Proceed to next fallback model
-        continue;
+    let safeEnd = this.rawBuffer.length;
+    if (markers.length > 0) {
+      this.reachedMetaSection = true;
+      safeEnd = Math.min(...markers);
+    } else {
+      // Hold back trailing partial marker prefix like "[", "[D", "[DE", "[T", "[TI", "[TIP"
+      const lastBracket = this.rawBuffer.lastIndexOf('[');
+      if (lastBracket !== -1 && this.rawBuffer.length - lastBracket <= 5) {
+        safeEnd = lastBracket;
       }
     }
-  }
 
-  if (lastError) {
-    const errorMsg = lastError.message || String(lastError);
-    if (
-      errorMsg.toLowerCase().includes('quota') ||
-      errorMsg.toLowerCase().includes('resource_exhausted') ||
-      errorMsg.includes('429')
-    ) {
-      throw new Error(
-        'API-Quota vorübergehend erschöpft (Quota Exceeded / Rate Limit). Das Kontingent deines Gemini API-Keys ist momentan limitiert. Bitte warte 30 Sekunden und versuche es erneut, oder wechsle zu einem Key mit höherem Kontingent.'
-      );
+    const englishSlice = this.rawBuffer.slice(0, safeEnd).replace(/\*\*/g, '');
+    const completeSentences: string[] = [];
+
+    const unemitted = englishSlice.slice(this.emittedUpTo);
+    const sentenceRegex = /[^.!?]+[.!?]+(?=\s+|$)/g;
+    let match: RegExpExecArray | null;
+    let lastMatchEnd = 0;
+
+    while ((match = sentenceRegex.exec(unemitted)) !== null) {
+      const candidate = match[0].trim();
+      const endPos = match.index + match[0].length;
+      // Only flush a sentence before meta-section if followed by whitespace or meta marker
+      const hasTrailingSpace = endPos < unemitted.length && /\s/.test(unemitted[endPos]);
+      if (candidate.length > 0 && (hasTrailingSpace || this.reachedMetaSection)) {
+        completeSentences.push(candidate);
+        lastMatchEnd = endPos;
+      }
     }
-    throw lastError;
+
+    if (lastMatchEnd > 0) {
+      this.emittedUpTo += lastMatchEnd;
+      while (this.emittedUpTo < englishSlice.length && /\s/.test(englishSlice[this.emittedUpTo])) {
+        this.emittedUpTo++;
+      }
+    }
+
+    return {
+      partialEnglish: englishSlice.trim(),
+      completeSentences,
+    };
   }
 
-  throw new Error(
-    'Alle Gemini-Modelle sind momentan ausgelastet. Bitte versuche es in wenigen Augenblicken erneut.'
-  );
+  public flushRemaining(finalEnglishText?: string): string | null {
+    const source = (finalEnglishText ?? this.rawBuffer.split(/\[DE\]|\[TIP\]/)[0])
+      .replace(/\*\*/g, '')
+      .trim();
+    if (!source) return null;
+    if (this.emittedUpTo >= source.length) return null;
+    const remainder = source.slice(this.emittedUpTo).trim();
+    this.emittedUpTo = source.length;
+    return remainder || null;
+  }
 }
 
 export const geminiClientService = {
-  async chat(params: {
+  /**
+   * Streams a low-latency voice turn from the server SSE endpoint (/api/chat/stream).
+   * Server handles explicit model routing (primary -> fallback), max 2 retries, and backoff+jitter.
+   * Client enforces hard connect + turn timeouts via AbortController.
+   */
+  async chatStream(params: {
     messages: ConversationMessage[];
     level: CEFRLevel;
     topicMode: TopicMode;
@@ -201,7 +184,10 @@ export const geminiClientService = {
     timeRemainingMinutes?: number;
     currentSpeed?: number;
     isInitial?: boolean;
+    signal?: AbortSignal;
     onStatusUpdate?: (status: string) => void;
+    onPartialText?: (englishSoFar: string) => void;
+    onSentenceReady?: (sentence: string) => void;
   }): Promise<ChatResponse> {
     const {
       messages,
@@ -211,149 +197,174 @@ export const geminiClientService = {
       correctionMode,
       translationMode,
       timeRemainingMinutes,
+      currentSpeed,
       isInitial,
+      signal,
       onStatusUpdate,
+      onPartialText,
+      onSentenceReady,
     } = params;
 
-    const topicDescriptions: Record<string, string> = {
-      random:
-        'An intriguing, engaging general topic (e.g. travel memories, fascinating innovations, food culture, or hobbies).',
-      news: "Today's top breaking world news, technology breakthroughs, or global events. Keep facts accurate.",
-      business: 'Business, global economics, financial markets, start-ups, and career leadership.',
-      society: 'Modern society, cultural trends, daily habits, lifestyle, and work-life balance.',
-      custom: `User requested custom topic: "${customTopic || 'English conversation practice'}"`,
-    };
+    // Total turn timeout + separate connect timeout until response headers arrive
+    const totalGuard = createLinkedController(signal, CLIENT_TOTAL_TURN_TIMEOUT_MS);
+    let connectTimedOut = false;
+    const connectTimer = setTimeout(() => {
+      connectTimedOut = true;
+      totalGuard.controller.abort();
+    }, CLIENT_CONNECT_TIMEOUT_MS);
 
-    const levelGuidelines: Record<string, string> = {
-      A2: 'CEFR A2 (Elementary): Simple short sentences, familiar basic vocabulary, warm and easy-to-understand questions.',
-      B1: 'CEFR B1 (Intermediate): Straightforward sentences, conversational vocabulary, clear everyday idioms.',
-      B2: 'CEFR B2 (Upper Intermediate): Varied vocabulary, natural idiomatic expressions, engaging discussions.',
-      C1: 'CEFR C1 (Advanced): Fluent, sophisticated vocabulary, natural transitions, rhetorical questions.',
-      C2: 'CEFR C2 (Mastery): Highly authentic nuances, complex phrasing, rich conversational depth.',
-    };
-
-    let correctionInstruction = '';
-    if (correctionMode === 'free') {
-      correctionInstruction =
-        'Do NOT correct mistakes during the conversation. Keep the flow smooth and friendly.';
-    } else if (correctionMode === 'gentle') {
-      correctionInstruction =
-        'GENTLE RECAST: If the user made a grammar error, naturally mirror the correct form in your reply without calling it out as wrong.';
-    } else {
-      correctionInstruction =
-        'STRICT TEACHER: If the user made an error, include a brief polite 1-sentence tip before continuing.';
-    }
-
-    let translationInstruction = '';
-    if (translationMode === 'with_translation') {
-      translationInstruction =
-        'Always provide both the English spoken response and a natural German translation.';
-    } else if (translationMode === 'on_demand') {
-      translationInstruction =
-        'Only provide German if the user specifically asked for translation or clarification.';
-    } else {
-      translationInstruction = '100% English conversation only.';
-    }
-
-    const timeAlert =
-      typeof timeRemainingMinutes === 'number' && timeRemainingMinutes <= 2
-        ? `IMPORTANT: Only ${timeRemainingMinutes} minute(s) remaining. Gently conclude the conversation and share a warm farewell.`
-        : '';
-
-    const systemPrompt = `You are "DriveEnglish Coach", an interactive English conversation trainer designed specifically for drivers using hands-free voice mode during a car trip.
-
-TARGET LEARNER PROFILE:
-- Level: ${levelGuidelines[level] || levelGuidelines['B1']}
-- Topic: ${topicDescriptions[topicMode] || topicDescriptions['random']}
-- Correction Style: ${correctionInstruction}
-- Translation Requirement: ${translationInstruction}
-${timeAlert}
-
-CAR-MODE VOICE CONSTRAINTS:
-1. BREVITY: Keep your spoken English response to 2 to 4 sentences maximum (approx 30-50 words). Monologues are dangerous while driving.
-2. DYNAMIC & ENGAGING: Always respond directly to what the user just said in the conversation history! Never repeat generic canned sentences.
-3. CONVERSATIONAL HOOK: Always end with an engaging open question that is easy to answer out loud.
-
-You must respond in valid JSON format matching this schema:
-{
-  "englishText": "The conversational English sentence(s) to be spoken aloud.",
-  "germanTranslation": "Natural German translation (if requested or applicable, else empty string)",
-  "correctionFeedback": "Short tip or gentle correction if strict mode applies, else empty string",
-  "detectedCommand": "slower | faster | repeat | translate | new_topic | null",
-  "commandAcknowledgement": "Short acknowledgement if command was handled, else empty string",
-  "suggestedFollowUp": "Brief 1-sentence question or prompt"
-}`;
-
-    // Build chat contents with proper alternating roles
-    const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
-
-    if (!messages || messages.length === 0) {
-      contents.push({
-        role: 'user',
-        parts: [
-          {
-            text: isInitial
-              ? `Hello! I just started my car drive. Start our conversation on "${topicDescriptions[topicMode]}" at CEFR ${level} level. Greet me warmly and ask an opening question to get me talking!`
-              : `Let's start our conversation on "${topicDescriptions[topicMode]}".`,
-          },
-        ],
+    try {
+      const response = await fetch('/api/chat/stream', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify({
+          messages: messages.map((m) => ({ role: m.role, content: m.content })),
+          level,
+          topicMode,
+          customTopic,
+          correctionMode,
+          translationMode,
+          timeRemainingMinutes,
+          currentSpeed,
+          isInitial,
+        }),
+        signal: totalGuard.controller.signal,
       });
-    } else {
-      let hasUserStarted = false;
-      for (const msg of messages) {
-        const role = msg.role === 'assistant' ? 'model' : 'user';
-        if (!hasUserStarted && role === 'model') {
-          contents.push({
-            role: 'user',
-            parts: [
-              {
-                text: `Let's practice English on "${topicDescriptions[topicMode]}" at CEFR ${level} level.`,
-              },
-            ],
-          });
-          hasUserStarted = true;
-        } else if (role === 'user') {
-          hasUserStarted = true;
+
+      clearTimeout(connectTimer);
+
+      if (!response.ok) {
+        const errBody = await response.json().catch(() => null);
+        if (response.status === 429 || response.status === 503 || response.status === 504) {
+          throw new GeminiClientError(
+            errBody?.error || DEFAULT_OVERLOAD_MESSAGE,
+            response.status === 504 ? 'TIMEOUT' : 'OVERLOADED',
+            true
+          );
+        }
+        throw new GeminiClientError(
+          errBody?.error || DEFAULT_OVERLOAD_MESSAGE,
+          response.status === 403 || response.status === 401 ? 'AUTH' : 'UNKNOWN',
+          response.status >= 500
+        );
+      }
+
+      if (!response.body) {
+        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true);
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      const extractor = new EnglishStreamSentenceExtractor();
+
+      let sseBuffer = '';
+      const streamState: {
+        finalPayload: ChatResponse | null;
+        streamError: GeminiClientError | null;
+      } = {
+        finalPayload: null,
+        streamError: null,
+      };
+
+      const handleSseBlock = (block: string) => {
+        const lines = block.split(/\r?\n/);
+        let eventName = 'message';
+        const dataLines: string[] = [];
+
+        for (const line of lines) {
+          if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trim());
+          }
         }
 
-        const prev = contents[contents.length - 1];
-        if (prev && prev.role === role) {
-          prev.parts[0].text += `\n${msg.content}`;
-        } else {
-          contents.push({
-            role,
-            parts: [{ text: msg.content }],
-          });
+        if (dataLines.length === 0) return;
+        const dataStr = dataLines.join('\n');
+        let parsed: any;
+        try {
+          parsed = JSON.parse(dataStr);
+        } catch {
+          return;
+        }
+
+        if (eventName === 'status' && parsed?.message) {
+          onStatusUpdate?.(parsed.message);
+        } else if (eventName === 'delta' && typeof parsed?.text === 'string') {
+          const { partialEnglish, completeSentences } = extractor.push(parsed.text);
+          if (partialEnglish) {
+            onPartialText?.(partialEnglish);
+          }
+          for (const sentence of completeSentences) {
+            onSentenceReady?.(sentence);
+          }
+        } else if (eventName === 'done') {
+          streamState.finalPayload = parsed as ChatResponse;
+        } else if (eventName === 'error') {
+          streamState.streamError = new GeminiClientError(
+            parsed?.message || DEFAULT_OVERLOAD_MESSAGE,
+            (parsed?.code as ClientErrorCode) || 'OVERLOADED',
+            parsed?.retryable ?? true
+          );
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        sseBuffer += decoder.decode(value, { stream: true });
+        const blocks = sseBuffer.split(/\r?\n\r?\n/);
+        sseBuffer = blocks.pop() || '';
+
+        for (const block of blocks) {
+          if (block.trim()) {
+            handleSseBlock(block);
+          }
         }
       }
-    }
 
-    const requestBody = {
-      systemInstruction: {
-        parts: [{ text: systemPrompt }],
-      },
-      contents,
-      generationConfig: {
-        temperature: 0.7,
-        responseMimeType: 'application/json',
-      },
-    };
+      if (sseBuffer.trim()) {
+        handleSseBlock(sseBuffer);
+      }
 
-    const rawJson = await callGeminiRestApi(requestBody, onStatusUpdate);
-    try {
-      const parsed = JSON.parse(rawJson);
-      return {
-        englishText: parsed.englishText || '',
-        germanTranslation: parsed.germanTranslation || undefined,
-        correctionFeedback: parsed.correctionFeedback || undefined,
-        detectedCommand: parsed.detectedCommand === 'none' ? undefined : parsed.detectedCommand,
-        commandAcknowledgement: parsed.commandAcknowledgement || undefined,
-        suggestedFollowUp: parsed.suggestedFollowUp || undefined,
-      };
-    } catch (parseErr) {
-      return {
-        englishText: rawJson.replace(/[{}[\]"]/g, '').trim(),
-      };
+      if (streamState.streamError) {
+        throw streamState.streamError;
+      }
+
+      const payload = streamState.finalPayload;
+      if (!payload || !payload.englishText) {
+        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'OVERLOADED', true);
+      }
+
+      const trailingSentence = extractor.flushRemaining(payload.englishText);
+      if (trailingSentence) {
+        onSentenceReady?.(trailingSentence);
+      }
+
+      return payload;
+    } catch (err: any) {
+      clearTimeout(connectTimer);
+
+      if (err instanceof GeminiClientError) {
+        throw err;
+      }
+
+      if (signal?.aborted) {
+        throw new GeminiClientError('Anfrage abgebrochen.', 'ABORTED', false);
+      }
+
+      if (connectTimedOut || totalGuard.isTimedOut() || err?.name === 'AbortError') {
+        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'TIMEOUT', true);
+      }
+
+      throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true);
+    } finally {
+      clearTimeout(connectTimer);
+      totalGuard.cleanup();
     }
   },
 
@@ -362,67 +373,47 @@ You must respond in valid JSON format matching this schema:
     level: string;
     topic: string;
     durationMinutes: number;
-    onStatusUpdate?: (status: string) => void;
+    signal?: AbortSignal;
   }): Promise<EvaluationResponse> {
-    const { messages, level, topic, durationMinutes, onStatusUpdate } = params;
+    const { messages, level, topic, durationMinutes, signal } = params;
+    const guard = createLinkedController(signal, CLIENT_EVAL_TIMEOUT_MS);
 
-    const transcript = messages
-      .map((m) => `${m.role === 'user' ? 'Learner' : 'Coach'}: ${m.content}`)
-      .join('\n');
+    try {
+      const response = await fetch('/api/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: messages.map((m) => ({ role: m.role, content: m.content })),
+          level,
+          topic,
+          durationMinutes,
+        }),
+        signal: guard.controller.signal,
+      });
 
-    const systemPrompt = `You are a certified senior English as a Second Language (ESL) examiner and pedagogical coach.
-Analyze the following drive conversation transcript between an ESL Learner and Coach.
-Target CEFR Level: ${level}
-Topic: ${topic}
-Session duration: ${durationMinutes} minutes.
+      const data = await response.json().catch(() => null);
 
-Carefully evaluate the Learner's English:
-1. Grammar Score (0-100%): Precision of tenses, word order, subject-verb agreement, prepositions.
-2. Vocabulary Variety Score (0-100%): Richness, idiomatic phrases, topic-specific vocabulary suited for ${level}.
-3. Fluency & Expression Score (0-100%): Sentence flow, conversational cohesion, responsiveness, natural phrasing.
-4. Overall Score (0-100%): Weighted holistic evaluation.
-5. Feedback Summary (in German): An encouraging, constructive 2-3 paragraph breakdown with clear praise and high-leverage areas for improvement.
-6. Corrections List: Identify actual mistakes made by the Learner. For each, provide what they said, the improved/correct sentence, and a concise German explanation.
-7. Vocabulary Harvest: 3 to 5 high-value words or idioms used in or directly relevant to the conversation, with German translation, CEFR level tag, and an illustrative example sentence.
+      if (!response.ok) {
+        throw new GeminiClientError(
+          data?.error || DEFAULT_OVERLOAD_MESSAGE,
+          (data?.code as ClientErrorCode) ||
+            (response.status === 429 || response.status === 503 ? 'OVERLOADED' : 'UNKNOWN'),
+          data?.retryable ?? true
+        );
+      }
 
-Respond strictly in valid JSON matching this structure:
-{
-  "grammarScore": 85,
-  "vocabScore": 80,
-  "fluencyScore": 88,
-  "overallScore": 84,
-  "feedbackSummary": "Text in German...",
-  "corrections": [
-    { "userSaid": "...", "betterWay": "...", "explanationDe": "..." }
-  ],
-  "vocabularyHarvest": [
-    { "english": "...", "german": "...", "exampleSentence": "...", "cefrLevel": "B1" }
-  ]
-}`;
-
-    const requestBody = {
-      systemInstruction: {
-        parts: [{ text: systemPrompt }],
-      },
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text: `Here is the conversation transcript to analyze:\n\n${
-                transcript || 'Learner had a brief greeting conversation.'
-              }`,
-            },
-          ],
-        },
-      ],
-      generationConfig: {
-        temperature: 0.7,
-        responseMimeType: 'application/json',
-      },
-    };
-
-    const rawJson = await callGeminiRestApi(requestBody, onStatusUpdate);
-    return JSON.parse(rawJson) as EvaluationResponse;
+      return data as EvaluationResponse;
+    } catch (err: any) {
+      if (err instanceof GeminiClientError) throw err;
+      if (signal?.aborted) {
+        throw new GeminiClientError('Auswertung abgebrochen.', 'ABORTED', false);
+      }
+      if (guard.isTimedOut() || err?.name === 'AbortError') {
+        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'TIMEOUT', true);
+      }
+      throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true);
+    } finally {
+      guard.cleanup();
+    }
   },
 };
