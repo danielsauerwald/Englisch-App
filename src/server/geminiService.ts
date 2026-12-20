@@ -63,11 +63,33 @@ export interface ModelAttemptDiagnostic {
   errorCode: string;
 }
 
+export interface SpeechRequestPayload {
+  text: string;
+  voice?: 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Aoede';
+  language?: string;
+  rate?: number;
+  level?: 'A2' | 'B1' | 'B2' | 'C1' | 'C2';
+}
+
+export interface SpeechResponsePayload {
+  audioBase64: string;
+  mimeType: string;
+  voice: string;
+  modelUsed: string;
+}
+
+export const ALLOWED_AI_VOICES = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede'] as const;
+export type AllowedAiVoice = (typeof ALLOWED_AI_VOICES)[number];
+
+export const NOT_FOUND_ERROR_MESSAGE = 'Modell nicht gefunden (404) – Modell-ID prüfen';
+export const OVERLOAD_ERROR_MESSAGE = 'Modell vorübergehend ausgelastet – erneut versuchen';
+
 export class GeminiServiceError extends Error {
   public readonly status: number;
   public readonly code: GeminiErrorCode;
   public readonly retryable: boolean;
   public readonly attempts?: ModelAttemptDiagnostic[];
+  public readonly modelsCalled?: string[];
 
   constructor(
     message: string,
@@ -76,6 +98,7 @@ export class GeminiServiceError extends Error {
       code: GeminiErrorCode;
       retryable: boolean;
       attempts?: ModelAttemptDiagnostic[];
+      modelsCalled?: string[];
     }
   ) {
     super(message);
@@ -84,12 +107,15 @@ export class GeminiServiceError extends Error {
     this.code = options.code;
     this.retryable = options.retryable;
     this.attempts = options.attempts;
+    this.modelsCalled = options.modelsCalled;
   }
 }
 
 export interface ModelRoutingConfig {
   primaryModel: string;
   fallbackModel: string;
+  ttsPrimaryModel: string;
+  ttsFallbackModel: string;
   maxRetriesPerTurn: number;
   baseBackoffMs: number;
   backoffMultiplier: number;
@@ -97,15 +123,18 @@ export interface ModelRoutingConfig {
   jitterMs: number;
   chatAttemptTimeoutMs: number;
   evalAttemptTimeoutMs: number;
+  ttsAttemptTimeoutMs: number;
 }
 
 /**
  * Fixed Free-Tier model routing chain (no process.env model variables required).
- * Primary fast Flash model -> Stable low-latency Fallback model.
+ * Uses verified, project-enabled Gemini models.
  */
 export const DEFAULT_MODEL_ROUTING: Readonly<ModelRoutingConfig> = {
   primaryModel: 'gemini-helium',
   fallbackModel: 'gemini-3.5-flash-lite',
+  ttsPrimaryModel: 'gemini-3.8-flash-lite-tts',
+  ttsFallbackModel: 'gemini-3.8-flash-tts',
   maxRetriesPerTurn: 1, // Free-Tier-friendly: 1 retry (Primary -> Fallback), max 2 requests/turn
   baseBackoffMs: 500,   // Short backoff with jitter before fallback retry
   backoffMultiplier: 2,
@@ -113,6 +142,7 @@ export const DEFAULT_MODEL_ROUTING: Readonly<ModelRoutingConfig> = {
   jitterMs: 250,
   chatAttemptTimeoutMs: 9000,
   evalAttemptTimeoutMs: 20000,
+  ttsAttemptTimeoutMs: 9000,
 };
 
 export function getModelRoutingConfig(): ModelRoutingConfig {
@@ -120,9 +150,10 @@ export function getModelRoutingConfig(): ModelRoutingConfig {
 }
 
 let cachedAiClient: GoogleGenAI | null = null;
+let cachedAudioAiClient: GoogleGenAI | null = null;
 let cachedApiKey: string | null = null;
 
-function getAiClient(): GoogleGenAI {
+function getValidatedApiKey(): string {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new GeminiServiceError(
@@ -130,6 +161,11 @@ function getAiClient(): GoogleGenAI {
       { status: 500, code: 'AUTH', retryable: false }
     );
   }
+  return apiKey;
+}
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = getValidatedApiKey();
   if (!cachedAiClient || cachedApiKey !== apiKey) {
     cachedApiKey = apiKey;
     cachedAiClient = new GoogleGenAI({
@@ -140,8 +176,29 @@ function getAiClient(): GoogleGenAI {
         },
       },
     });
+    cachedAudioAiClient = null;
   }
   return cachedAiClient;
+}
+
+/**
+ * Dedicated v1beta client for Gemini 3.8 TTS models (speech_config & speech_metadata require v1beta).
+ */
+function getAudioAiClient(): GoogleGenAI {
+  const apiKey = getValidatedApiKey();
+  if (!cachedAudioAiClient || cachedApiKey !== apiKey) {
+    cachedApiKey = apiKey;
+    cachedAudioAiClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedAudioAiClient;
 }
 
 function extractStatusCode(err: any): number {
@@ -308,14 +365,27 @@ function normalizeFinalError(
   attempts?: ModelAttemptDiagnostic[]
 ): GeminiServiceError {
   const safeAttempts = attempts && attempts.length > 0 ? attempts : undefined;
+  const modelsCalled = safeAttempts
+    ? Array.from(new Set(safeAttempts.map((a) => a.model)))
+    : undefined;
 
   if (err instanceof GeminiServiceError) {
+    if (err.status === 404 || err.code === 'NOT_FOUND') {
+      return new GeminiServiceError(NOT_FOUND_ERROR_MESSAGE, {
+        status: 404,
+        code: 'NOT_FOUND',
+        retryable: false,
+        attempts: safeAttempts ?? err.attempts,
+        modelsCalled: modelsCalled ?? err.modelsCalled,
+      });
+    }
     if (err.code === 'OVERLOADED' || err.code === 'TIMEOUT') {
-      return new GeminiServiceError('Modell vorübergehend ausgelastet – erneut versuchen', {
+      return new GeminiServiceError(OVERLOAD_ERROR_MESSAGE, {
         status: err.status,
         code: err.code,
         retryable: true,
         attempts: safeAttempts ?? err.attempts,
+        modelsCalled: modelsCalled ?? err.modelsCalled,
       });
     }
     return new GeminiServiceError(err.message, {
@@ -323,6 +393,7 @@ function normalizeFinalError(
       code: err.code,
       retryable: err.retryable,
       attempts: safeAttempts ?? err.attempts,
+      modelsCalled: modelsCalled ?? err.modelsCalled,
     });
   }
 
@@ -332,42 +403,53 @@ function normalizeFinalError(
   if (status === 401 || status === 403 || rawMsg.includes('API_KEY_INVALID')) {
     return new GeminiServiceError(
       'API-Schlüssel ungültig oder ohne Berechtigung. Bitte in den Einstellungen prüfen.',
-      { status: 403, code: 'AUTH', retryable: false, attempts: safeAttempts }
+      { status: 403, code: 'AUTH', retryable: false, attempts: safeAttempts, modelsCalled }
     );
   }
 
   if (status === 404) {
-    return new GeminiServiceError('Modell vorübergehend ausgelastet – erneut versuchen', {
+    return new GeminiServiceError(NOT_FOUND_ERROR_MESSAGE, {
       status: 404,
       code: 'NOT_FOUND',
-      retryable: true,
+      retryable: false,
       attempts: safeAttempts,
+      modelsCalled,
     });
   }
 
   if (isRetryableError(err) || status === 429 || status === 503 || status === 504) {
-    return new GeminiServiceError('Modell vorübergehend ausgelastet – erneut versuchen', {
+    return new GeminiServiceError(OVERLOAD_ERROR_MESSAGE, {
       status: status === 429 ? 429 : status === 504 ? 504 : 503,
       code: status === 504 ? 'TIMEOUT' : 'OVERLOADED',
       retryable: true,
       attempts: safeAttempts,
+      modelsCalled,
     });
   }
 
-  return new GeminiServiceError('Modell vorübergehend ausgelastet – erneut versuchen', {
+  return new GeminiServiceError(OVERLOAD_ERROR_MESSAGE, {
     status,
     code: 'UNKNOWN',
     retryable: true,
     attempts: safeAttempts,
+    modelsCalled,
   });
 }
 
 /**
- * Compact, low-latency system prompt for the hands-free voice loop.
+ * Compact, low-latency system prompt for the hands-free voice loop
+ * with explicit articulation, sentence pacing, and speed guidance for car/A2 use.
  */
 function buildCompactVoiceSystemPrompt(payload: ChatRequestPayload): string {
-  const { level, topicMode, customTopic, correctionMode, translationMode, timeRemainingMinutes } =
-    payload;
+  const {
+    level,
+    topicMode,
+    customTopic,
+    correctionMode,
+    translationMode,
+    timeRemainingMinutes,
+    currentSpeed,
+  } = payload;
 
   const topicMap: Record<string, string> = {
     random: 'engaging everyday topic (travel, tech, food, hobbies)',
@@ -391,6 +473,11 @@ function buildCompactVoiceSystemPrompt(payload: ChatRequestPayload): string {
       ? 'Only add a "[DE] " line if the driver asked for a translation.'
       : 'English only. Do not add [DE].';
 
+  const paceRule =
+    level === 'A2' || (typeof currentSpeed === 'number' && currentSpeed <= 0.9)
+      ? 'Spoken clarity (A2/slow car mode): use very clear, simple words, crisp articulation, short sentences (max 10 words each), and clear full stops for brief pauses between sentences.'
+      : 'Spoken clarity (car mode): write natural, clearly articulated spoken English with clean punctuation for brief pauses between sentences.';
+
   const wrapUp =
     typeof timeRemainingMinutes === 'number' && timeRemainingMinutes <= 2
       ? `Only ${timeRemainingMinutes} min left: wrap up warmly.`
@@ -400,6 +487,7 @@ function buildCompactVoiceSystemPrompt(payload: ChatRequestPayload): string {
     `You are DriveEnglish, a hands-free English voice coach for a car driver (CEFR ${level}).`,
     `Topic: ${topicMap[topicMode] || topicMap.random}.`,
     `Style: 2-3 short, spoken English sentences (max 45 words). Always reply directly to what the driver said and end with 1 easy open question.`,
+    paceRule,
     correctionRule,
     translationRule,
     wrapUp,
@@ -489,6 +577,7 @@ export async function processChatStream(
 
   let lastError: any = null;
   const attempts: ModelAttemptDiagnostic[] = [];
+  const failed404Models = new Set<string>();
 
   for (let attemptIdx = 0; attemptIdx < plan.length; attemptIdx++) {
     if (signal?.aborted) {
@@ -500,6 +589,11 @@ export async function processChatStream(
     }
 
     const model = plan[attemptIdx];
+    // Never blind-retry a model ID that already returned 404
+    if (failed404Models.has(model)) {
+      continue;
+    }
+
     const role: 'Primary' | 'Fallback' = attemptIdx === 0 ? 'Primary' : 'Fallback';
     let emittedAnyToken = false;
     let accumulated = '';
@@ -596,13 +690,19 @@ export async function processChatStream(
         throw normalizeFinalError(err, attempts);
       }
 
-      if (isLastAttempt) {
-        break;
+      if (status === 404) {
+        failed404Models.add(model);
+        const hasDifferentNextModel = plan
+          .slice(attemptIdx + 1)
+          .some((nextModel) => !failed404Models.has(nextModel));
+        if (!hasDifferentNextModel) {
+          throw normalizeFinalError(err, attempts);
+        }
+        continue;
       }
 
-      if (status === 404) {
-        // Immediate switch to fallback model on 404
-        continue;
+      if (isLastAttempt) {
+        break;
       }
 
       if (isRetryableError(err)) {
@@ -700,9 +800,14 @@ Return scores (0-100) for grammarScore, vocabScore, fluencyScore, overallScore; 
 
   let lastError: any = null;
   const attempts: ModelAttemptDiagnostic[] = [];
+  const failed404Models = new Set<string>();
 
   for (let attemptIdx = 0; attemptIdx < plan.length; attemptIdx++) {
     const model = plan[attemptIdx];
+    if (failed404Models.has(model)) {
+      continue;
+    }
+
     const role: 'Primary' | 'Fallback' = attemptIdx === 0 ? 'Primary' : 'Fallback';
     try {
       const interaction = await withAttemptTimeout(
@@ -757,8 +862,166 @@ Return scores (0-100) for grammarScore, vocabScore, fluencyScore, overallScore; 
       if (status === 400 || status === 401 || status === 403) {
         throw normalizeFinalError(err, attempts);
       }
+
+      if (status === 404) {
+        failed404Models.add(model);
+        const hasDifferentNextModel = plan
+          .slice(attemptIdx + 1)
+          .some((nextModel) => !failed404Models.has(nextModel));
+        if (!hasDifferentNextModel) {
+          throw normalizeFinalError(err, attempts);
+        }
+        continue;
+      }
+
       if (isLastAttempt) break;
-      if (status === 404) continue;
+
+      if (isRetryableError(err)) {
+        const delayMs = computeBackoffWithJitter(attemptIdx + 1, cfg);
+        await sleepWithAbort(delayMs, signal);
+        continue;
+      }
+
+      throw normalizeFinalError(err, attempts);
+    }
+  }
+
+  throw normalizeFinalError(lastError, attempts);
+}
+
+/**
+ * Native Gemini TTS via v1beta Interactions API (gemini-3.8-flash-lite-tts -> gemini-3.8-flash-tts).
+ * Produces natural, clearly articulated WAV audio tailored to CEFR level and speaking speed.
+ */
+export async function synthesizeSpeech(
+  payload: SpeechRequestPayload,
+  signal?: AbortSignal
+): Promise<SpeechResponsePayload> {
+  const cleanText = payload.text?.trim();
+  if (!cleanText) {
+    throw new GeminiServiceError('Kein Text für die Sprachausgabe vorhanden.', {
+      status: 400,
+      code: 'UNKNOWN',
+      retryable: false,
+    });
+  }
+
+  const audioAi = getAudioAiClient();
+  const cfg = getModelRoutingConfig();
+  const voice: AllowedAiVoice = ALLOWED_AI_VOICES.includes(payload.voice as AllowedAiVoice)
+    ? (payload.voice as AllowedAiVoice)
+    : 'Kore';
+  const language = payload.language || 'en-US';
+  const rate = typeof payload.rate === 'number' ? payload.rate : 1.0;
+
+  const paceDescriptor =
+    rate <= 0.8
+      ? 'slow, deliberate pace with clear pauses between sentences'
+      : rate <= 0.92 || payload.level === 'A2'
+      ? 'calm, unhurried pace with crisp articulation and brief pauses between sentences'
+      : rate >= 1.15
+      ? 'lively, fluent pace with clear pronunciation'
+      : 'natural, clear pace with crisp articulation and brief pauses between sentences';
+
+  const style =
+    language.startsWith('de')
+      ? `Friendly, clear German voice coach speaking at a ${paceDescriptor}.`
+      : `Warm, natural English tutor for car hands-free practice speaking with clear pronunciation, crisp articulation, and ${paceDescriptor}.`;
+
+  const ttsPlan = Array.from(new Set([cfg.ttsPrimaryModel, cfg.ttsFallbackModel]));
+  const attempts: ModelAttemptDiagnostic[] = [];
+  const failed404Models = new Set<string>();
+  let lastError: any = null;
+
+  for (let attemptIdx = 0; attemptIdx < ttsPlan.length; attemptIdx++) {
+    const model = ttsPlan[attemptIdx];
+    if (failed404Models.has(model)) continue;
+
+    const role: 'Primary' | 'Fallback' = attemptIdx === 0 ? 'Primary' : 'Fallback';
+    try {
+      const interaction = await withAttemptTimeout(
+        (attemptSignal) =>
+          audioAi.interactions.create(
+            {
+              model,
+              input: [
+                {
+                  type: 'text',
+                  text: cleanText,
+                  annotations: [
+                    {
+                      type: 'speech_metadata',
+                      style,
+                    },
+                  ],
+                },
+              ],
+              response_format: { type: 'audio' },
+              generation_config: {
+                speech_config: [
+                  {
+                    language,
+                    voice,
+                  },
+                ],
+              },
+              store: false,
+            },
+            {
+              signal: attemptSignal,
+              timeout: cfg.ttsAttemptTimeoutMs,
+            }
+          ),
+        cfg.ttsAttemptTimeoutMs,
+        signal
+      );
+
+      const audio = interaction.output_audio;
+      if (!audio?.data) {
+        throw new GeminiServiceError('Kein Audio-Stream vom Modell erhalten.', {
+          status: 503,
+          code: 'OVERLOADED',
+          retryable: true,
+        });
+      }
+
+      return {
+        audioBase64: audio.data,
+        mimeType: audio.mime_type || 'audio/wav',
+        voice,
+        modelUsed: model,
+      };
+    } catch (err: any) {
+      lastError = err;
+      if (signal?.aborted || err?.code === 'ABORTED' || err?.name === 'AbortError') {
+        throw new GeminiServiceError('Anfrage abgebrochen.', {
+          status: 499,
+          code: 'ABORTED',
+          retryable: false,
+        });
+      }
+
+      const status = extractStatusCode(err);
+      const errorCode = extractErrorCode(err, status);
+      attempts.push({ role, model, status, errorCode });
+      console.warn('[Gemini TTS attempt failed]', { role, model, status, errorCode });
+
+      if (status === 400 || status === 401 || status === 403) {
+        throw normalizeFinalError(err, attempts);
+      }
+
+      if (status === 404) {
+        failed404Models.add(model);
+        const hasDifferentNext = ttsPlan
+          .slice(attemptIdx + 1)
+          .some((nextModel) => !failed404Models.has(nextModel));
+        if (!hasDifferentNext) {
+          throw normalizeFinalError(err, attempts);
+        }
+        continue;
+      }
+
+      if (attemptIdx >= ttsPlan.length - 1) break;
 
       if (isRetryableError(err)) {
         const delayMs = computeBackoffWithJitter(attemptIdx + 1, cfg);

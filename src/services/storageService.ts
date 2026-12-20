@@ -10,6 +10,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   customTopic: '',
   correctionMode: 'gentle',
   translationMode: 'with_translation',
+  aiVoice: 'Kore',
   voiceURI: null,
   speechRate: 1.0,
 };

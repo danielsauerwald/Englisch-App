@@ -14,7 +14,7 @@ import {
   AlertTriangle,
   RefreshCw,
 } from 'lucide-react';
-import { UserSettings, ConversationMessage } from '../types/index.ts';
+import { UserSettings, ConversationMessage, AiVoiceName, AI_VOICE_OPTIONS } from '../types/index.ts';
 import { speechService, VoiceCommandType } from '../services/speechService.ts';
 import { wakeLockService } from '../services/wakeLockService.ts';
 import {
@@ -25,6 +25,7 @@ import {
 
 interface CarModeScreenProps {
   settings: UserSettings;
+  onUpdateSettings: (settings: UserSettings) => void;
   onFinishSession: (messages: ConversationMessage[], durationMinutes: number) => void;
   onExitWithoutSave: () => void;
 }
@@ -40,6 +41,7 @@ interface PendingTurn {
 
 export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   settings,
+  onUpdateSettings,
   onFinishSession,
   onExitWithoutSave,
 }) => {
@@ -51,7 +53,10 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   const [interimTranscript, setInterimTranscript] = useState('');
   const [lastUserSpeech, setLastUserSpeech] = useState('');
   const [apiError, setApiError] = useState<string | null>(null);
-  const [apiErrorDetails, setApiErrorDetails] = useState<string | null>(null);
+  const [apiErrorDiag, setApiErrorDiag] = useState<{
+    statusLine: string | null;
+    modelsLine: string | null;
+  } | null>(null);
 
   // 3.5s Denkpause (Extended thinking buffer before sending to Gemini)
   const [silenceCountdown, setSilenceCountdown] = useState<number | null>(null);
@@ -69,7 +74,8 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     english: 'Bereit zum Losfahren – du kannst sofort sprechen oder kurz auf die Begrüßung warten.',
   });
 
-  // Voice Rate Control (modifiable via speech or buttons)
+  // Voice & Rate Control (modifiable via dropdown, speech, or buttons; persisted immediately)
+  const [selectedVoice, setSelectedVoice] = useState<AiVoiceName>(settings.aiVoice || 'Kore');
   const [currentSpeed, setCurrentSpeed] = useState<number>(settings.speechRate);
   const [statusMessage, setStatusMessage] = useState<string>('Bereit – du kannst sprechen');
   const [commandFeedback, setCommandFeedback] = useState<string | null>(null);
@@ -97,6 +103,26 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   useEffect(() => {
     currentSpeedRef.current = currentSpeed;
   }, [currentSpeed]);
+
+  const selectedVoiceRef = useRef<AiVoiceName>(selectedVoice);
+  useEffect(() => {
+    selectedVoiceRef.current = selectedVoice;
+  }, [selectedVoice]);
+
+  const handleSelectVoice = useCallback(
+    (voice: AiVoiceName) => {
+      setSelectedVoice(voice);
+      selectedVoiceRef.current = voice;
+      onUpdateSettings({
+        ...settings,
+        aiVoice: voice,
+        speechRate: currentSpeedRef.current,
+      });
+      setCommandFeedback(`Stimme: ${voice}`);
+      setTimeout(() => setCommandFeedback(null), 2000);
+    },
+    [onUpdateSettings, settings]
+  );
 
   useEffect(() => {
     sessionPhaseRef.current = sessionPhase;
@@ -178,37 +204,40 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     };
   }, [handleWrapUpAndFinish]);
 
-  // Single-shot TTS (used for voice commands like Repeat / Translate)
+  // Primary natural Gemini TTS playback (browser TTS only as silent fallback if no audio arrives)
   const speakAiText = useCallback(
     (english: string, onComplete?: () => void) => {
       setSessionPhase('speaking');
-      setStatusMessage('KI spricht...');
+      setStatusMessage(`KI spricht (${selectedVoiceRef.current})...`);
 
-      speechService.speak(english, {
+      speechService.speakNatural(english, {
+        aiVoice: selectedVoiceRef.current,
+        level: settings.level,
         voiceURI: settings.voiceURI,
         rate: currentSpeedRef.current,
+        lang: 'en-US',
         onStart: () => {
           setSessionPhase('speaking');
           setIsListening(false);
         },
         onEnd: () => {
           setSessionPhase('ready');
-          setStatusMessage('Höre zu...');
+          setStatusMessage('Höre zu (Du kannst sprechen)...');
           onComplete?.();
         },
         onError: () => {
           setSessionPhase('ready');
-          setStatusMessage('Höre zu...');
+          setStatusMessage('Höre zu (Du kannst sprechen)...');
           onComplete?.();
         },
       });
     },
-    [settings.voiceURI]
+    [settings.level, settings.voiceURI]
   );
 
   /**
-   * Streams a turn from the server with explicit model fallback, AbortController timeout,
-   * and Ready-State sentence-by-sentence audio playback.
+   * Streams text live from the server with explicit model fallback & AbortController timeout,
+   * then plays natural Gemini native audio using the selected AI voice and speed.
    */
   const sendToGemini = useCallback(
     async (
@@ -223,7 +252,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       activeRequestAbortRef.current = controller;
 
       setApiError(null);
-      setApiErrorDetails(null);
+      setApiErrorDiag(null);
       pendingRetryTurnRef.current = {
         userText,
         overrideTopicMode,
@@ -256,28 +285,6 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
 
       const minutesLeft = Math.max(1, Math.ceil(secondsRemainingRef.current / 60));
 
-      // Prepare Ready-State audio stream queue; playback begins only once Ready-State & 1st sentence arrive
-      let streamSessionId: number | null = null;
-      let playbackStarted = false;
-
-      const ensureStreamAudioSession = () => {
-        if (streamSessionId !== null) return streamSessionId;
-        streamSessionId = speechService.beginStreamSession({
-          onPlaybackStart: () => {
-            playbackStarted = true;
-            setSessionPhase('speaking');
-            setStatusMessage('KI spricht...');
-          },
-          onPlaybackEnd: () => {
-            if (!controller.signal.aborted) {
-              setSessionPhase('ready');
-              setStatusMessage('Höre zu (Du kannst sprechen)...');
-            }
-          },
-        });
-        return streamSessionId;
-      };
-
       try {
         const data = await geminiClientService.chatStream({
           messages: currentHistory,
@@ -304,15 +311,6 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
                 correctionFeedback: undefined,
               }));
             }
-          },
-          onSentenceReady: (sentence: string) => {
-            if (controller.signal.aborted) return;
-            const sid = ensureStreamAudioSession();
-            speechService.enqueueStreamChunk(sid, sentence, {
-              voiceURI: settings.voiceURI,
-              rate: currentSpeedRef.current,
-              lang: 'en-US',
-            });
           },
         });
 
@@ -347,18 +345,10 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         });
         pendingRetryTurnRef.current = null;
         setApiError(null);
-        setApiErrorDetails(null);
+        setApiErrorDiag(null);
 
-        if (streamSessionId !== null) {
-          speechService.endStreamSession(streamSessionId);
-          if (!playbackStarted && !speechService.isSpeakingAudio()) {
-            setSessionPhase('ready');
-            setStatusMessage('Höre zu (Du kannst sprechen)...');
-          }
-        } else {
-          // If no chunk was queued during stream (e.g. very short reply), speak cleanly once ready
-          speakAiText(assistantText);
-        }
+        // Speak reply using natural Gemini AI voice (browser TTS only as silent fallback)
+        speakAiText(assistantText);
       } catch (err: any) {
         if (controller.signal.aborted || err?.code === 'ABORTED') {
           return;
@@ -370,9 +360,9 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
             ? err.message
             : 'Modell vorübergehend ausgelastet – erneut versuchen';
         setApiError(message);
-        setApiErrorDetails(formatErrorDiagnostics(err));
+        setApiErrorDiag(formatErrorDiagnostics(err));
         setSessionPhase('error');
-        setStatusMessage('Modell vorübergehend ausgelastet – erneut versuchen');
+        setStatusMessage(message);
       } finally {
         if (activeRequestAbortRef.current === controller) {
           activeRequestAbortRef.current = null;
@@ -400,7 +390,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   // Dismiss error and continue speaking seamlessly
   const handleDismissErrorAndListen = useCallback(() => {
     setApiError(null);
-    setApiErrorDetails(null);
+    setApiErrorDiag(null);
     setSessionPhase('ready');
     setIsUserPaused(false);
     speechService.setAutoListen(true);
@@ -415,8 +405,16 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         const newSpeed = Math.max(0.6, Number((currentSpeedRef.current - 0.15).toFixed(2)));
         setCurrentSpeed(newSpeed);
         currentSpeedRef.current = newSpeed;
-        setCommandFeedback(`Sprechtempo: ${newSpeed}x`);
-        speechService.speak('Speaking slower now.', {
+        speechService.setActivePlaybackRate(newSpeed);
+        onUpdateSettings({
+          ...settings,
+          aiVoice: selectedVoiceRef.current,
+          speechRate: newSpeed,
+        });
+        setCommandFeedback(`Sprechtempo: ${newSpeed.toFixed(2)}x`);
+        speechService.speakNatural('Okay. I will speak more slowly and clearly now.', {
+          aiVoice: selectedVoiceRef.current,
+          level: settings.level,
           voiceURI: settings.voiceURI,
           rate: newSpeed,
         });
@@ -425,8 +423,16 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         const newSpeed = Math.min(1.4, Number((currentSpeedRef.current + 0.15).toFixed(2)));
         setCurrentSpeed(newSpeed);
         currentSpeedRef.current = newSpeed;
-        setCommandFeedback(`Sprechtempo: ${newSpeed}x`);
-        speechService.speak('Speeding up.', {
+        speechService.setActivePlaybackRate(newSpeed);
+        onUpdateSettings({
+          ...settings,
+          aiVoice: selectedVoiceRef.current,
+          speechRate: newSpeed,
+        });
+        setCommandFeedback(`Sprechtempo: ${newSpeed.toFixed(2)}x`);
+        speechService.speakNatural('Okay, speeding up a little.', {
+          aiVoice: selectedVoiceRef.current,
+          level: settings.level,
           voiceURI: settings.voiceURI,
           rate: newSpeed,
         });
@@ -440,7 +446,8 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       } else if (command === 'translate') {
         setCommandFeedback('Deutsche Übersetzung');
         if (lastAiResponse.german) {
-          speechService.speak(lastAiResponse.german, {
+          speechService.speakNatural(lastAiResponse.german, {
+            aiVoice: selectedVoiceRef.current,
             lang: 'de-DE',
             rate: 1.0,
           });
@@ -457,7 +464,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         handleWrapUpAndFinish();
       }
     },
-    [handleWrapUpAndFinish, lastAiResponse, sendToGemini, settings.voiceURI, speakAiText]
+    [handleWrapUpAndFinish, lastAiResponse, onUpdateSettings, sendToGemini, settings, speakAiText]
   );
 
   // Barge-In handler: immediately stops TTS & any in-flight stream and listens
@@ -473,7 +480,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       speechService.cancelSpeech();
       setSessionPhase('ready');
       setApiError(null);
-      setApiErrorDetails(null);
+      setApiErrorDiag(null);
       setStatusMessage('Unterbrochen – Höre dir zu...');
       speechService.startListening(true);
     }
@@ -511,7 +518,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       }
       if (apiError) {
         setApiError(null);
-        setApiErrorDetails(null);
+        setApiErrorDiag(null);
         setSessionPhase('ready');
       }
       setInterimTranscript(text);
@@ -539,7 +546,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       setLastUserSpeech(newFull);
       setInterimTranscript('');
       setApiError(null);
-      setApiErrorDetails(null);
+      setApiErrorDiag(null);
 
       // Immediate voice commands bypass the Denkpause
       const detected = speechService.detectVoiceCommand(newFull);
@@ -682,6 +689,19 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           <span className="px-2 py-1 rounded-xl bg-slate-800 text-cyan-400 font-mono text-xs border border-slate-700">
             {currentSpeed.toFixed(1)}x
           </span>
+          <select
+            aria-label="KI-Stimme wählen"
+            value={selectedVoice}
+            onChange={(e) => handleSelectVoice(e.target.value as AiVoiceName)}
+            className="px-2 py-1 rounded-xl bg-slate-800 text-slate-200 font-semibold text-xs border border-slate-700 focus:outline-none focus:border-cyan-400 cursor-pointer"
+            title="KI-Stimme für den nächsten Turn"
+          >
+            {AI_VOICE_OPTIONS.map((v) => (
+              <option key={v.id} value={v.id}>
+                {v.label}
+              </option>
+            ))}
+          </select>
         </div>
 
         {/* Center: Drive Countdown Timer */}
@@ -878,12 +898,16 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
               </h3>
             </div>
             <p className="text-xs sm:text-sm text-rose-200/90">
-              Der automatische Ausweichversuch war nicht erfolgreich. Du kannst den letzten Schritt
-              manuell wiederholen oder einfach weitersprechen.
+              {apiError.includes('404')
+                ? 'Die aufgerufene Modell-ID wurde vom Endpunkt nicht gefunden. Bitte prüfe die Modell-Konfiguration.'
+                : 'Der automatische Ausweichversuch war nicht erfolgreich. Du kannst den letzten Schritt manuell wiederholen oder einfach weitersprechen.'}
             </p>
-            {apiErrorDetails && (
-              <div className="px-2.5 py-1.5 rounded-lg bg-rose-950/90 border border-rose-500/40 font-mono text-[11px] leading-snug text-rose-200 break-words">
-                {apiErrorDetails}
+            {(apiErrorDiag?.statusLine || apiErrorDiag?.modelsLine) && (
+              <div className="px-2.5 py-1.5 rounded-lg bg-rose-950/90 border border-rose-500/40 font-mono text-[11px] leading-snug text-rose-200 break-words space-y-0.5">
+                {apiErrorDiag.statusLine && <div>{apiErrorDiag.statusLine}</div>}
+                {apiErrorDiag.modelsLine && (
+                  <div className="text-rose-300/90">{apiErrorDiag.modelsLine}</div>
+                )}
               </div>
             )}
             <div className="flex flex-col sm:flex-row gap-2 pt-1">

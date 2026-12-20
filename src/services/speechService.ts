@@ -1,3 +1,6 @@
+import { AiVoiceName, CEFRLevel } from '../types/index.ts';
+import { geminiClientService } from './geminiClientService.ts';
+
 // Web Speech API interface definitions for TypeScript
 declare global {
   interface Window {
@@ -37,6 +40,12 @@ export interface SpeakOptions {
   onError?: (err: any) => void;
 }
 
+export interface NaturalSpeakOptions extends SpeakOptions {
+  aiVoice?: AiVoiceName;
+  level?: CEFRLevel;
+  allowBrowserFallback?: boolean;
+}
+
 interface QueuedChunk {
   text: string;
   options: SpeakOptions;
@@ -51,6 +60,11 @@ class SpeechService {
   private isIntentionalAbort: boolean = false;
   private autoListenEnabled: boolean = true;
   private restartTimeout: ReturnType<typeof setTimeout> | null = null;
+
+  // Native Gemini Audio Playback state
+  private activeAudio: HTMLAudioElement | null = null;
+  private activeAudioUrl: string | null = null;
+  private ttsAbortController: AbortController | null = null;
 
   // Ready-State & Streaming Speech Queue
   private isAudioReady: boolean = false;
@@ -214,10 +228,18 @@ class SpeechService {
   }
 
   public isSpeakingAudio(): boolean {
+    const isNativePlaying = Boolean(this.activeAudio && !this.activeAudio.paused && !this.activeAudio.ended);
     return (
       this.isSpeaking ||
+      isNativePlaying ||
       (typeof window !== 'undefined' && Boolean(window.speechSynthesis?.speaking))
     );
+  }
+
+  public setActivePlaybackRate(rate: number): void {
+    if (this.activeAudio) {
+      this.activeAudio.playbackRate = Math.max(0.65, Math.min(1.35, rate));
+    }
   }
 
   /**
@@ -348,6 +370,30 @@ class SpeechService {
     this.abortListening();
   }
 
+  private cleanupActiveAudio(): void {
+    if (this.ttsAbortController) {
+      this.ttsAbortController.abort();
+      this.ttsAbortController = null;
+    }
+    if (this.activeAudio) {
+      try {
+        this.activeAudio.onplay = null;
+        this.activeAudio.onended = null;
+        this.activeAudio.onerror = null;
+        this.activeAudio.pause();
+        this.activeAudio.currentTime = 0;
+        this.activeAudio.src = '';
+      } catch {
+        // Ignore cleanup errors
+      }
+      this.activeAudio = null;
+    }
+    if (this.activeAudioUrl) {
+      URL.revokeObjectURL(this.activeAudioUrl);
+      this.activeAudioUrl = null;
+    }
+  }
+
   public cancelSpeech(): void {
     this.streamSessionId += 1;
     this.speechQueue = [];
@@ -361,11 +407,13 @@ class SpeechService {
       this.restartTimeout = null;
     }
 
+    this.cleanupActiveAudio();
+
     if (this.isSpeechSynthesisSupported()) {
       window.speechSynthesis.cancel();
-      this.isSpeaking = false;
       this.currentUtterance = null;
     }
+    this.isSpeaking = false;
   }
 
   private pickVoice(voiceURI?: string | null, lang?: string): SpeechSynthesisVoice | null {
@@ -588,6 +636,122 @@ class SpeechService {
       runSpeak();
     } else {
       this.ensureAudioReady().then(runSpeak);
+    }
+  }
+
+  /**
+   * Primary natural audio playback using Gemini native TTS (/api/tts, audio/wav).
+   * Falls back silently to browser speechSynthesis ONLY if Gemini audio is unavailable.
+   */
+  public async speakNatural(text: string, options: NaturalSpeakOptions = {}): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      options.onEnd?.();
+      return;
+    }
+
+    this.abortListening();
+    this.cancelSpeech();
+    const mySessionId = this.streamSessionId;
+
+    const controller = new AbortController();
+    this.ttsAbortController = controller;
+    const rate = Math.max(0.6, Math.min(1.4, options.rate ?? 1.0));
+
+    try {
+      const tts = await geminiClientService.synthesizeSpeech({
+        text: trimmed,
+        voice: options.aiVoice || 'Kore',
+        language: options.lang || 'en-US',
+        rate,
+        level: options.level,
+        signal: controller.signal,
+      });
+
+      if (mySessionId !== this.streamSessionId || controller.signal.aborted) {
+        return;
+      }
+
+      const binary = atob(tts.audioBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+
+      const blob = new Blob([bytes], { type: tts.mimeType || 'audio/wav' });
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      // Preserve natural voice pitch while applying user speed preference
+      (audio as any).preservesPitch = true;
+      audio.playbackRate = Math.max(0.7, Math.min(1.3, rate));
+
+      this.activeAudio = audio;
+      this.activeAudioUrl = url;
+      this.ttsAbortController = null;
+
+      await new Promise<void>((resolve) => {
+        let finished = false;
+        const finish = (isErr = false, err?: any) => {
+          if (finished) return;
+          finished = true;
+          if (this.activeAudio === audio) {
+            this.cleanupActiveAudio();
+          } else {
+            URL.revokeObjectURL(url);
+          }
+          if (mySessionId !== this.streamSessionId) {
+            resolve();
+            return;
+          }
+          this.isSpeaking = false;
+          if (isErr) {
+            options.onError?.(err);
+          } else {
+            options.onEnd?.();
+          }
+
+          if (this.restartTimeout) clearTimeout(this.restartTimeout);
+          this.restartTimeout = setTimeout(() => {
+            if (!this.isSpeaking && this.autoListenEnabled) {
+              this.startListening();
+            }
+          }, 350);
+          resolve();
+        };
+
+        audio.onplay = () => {
+          if (mySessionId !== this.streamSessionId) return;
+          this.isSpeaking = true;
+          options.onStart?.();
+
+          // Re-enable mic shortly after playback begins for hands-free barge-in
+          if (this.restartTimeout) clearTimeout(this.restartTimeout);
+          this.restartTimeout = setTimeout(() => {
+            if (mySessionId === this.streamSessionId && this.isSpeaking && this.autoListenEnabled) {
+              this.startListening(true);
+            }
+          }, 400);
+        };
+
+        audio.onended = () => finish(false);
+        audio.onerror = (e) => finish(true, e);
+
+        audio.play().catch((playErr) => {
+          console.warn('Native audio play() blocked/failed:', playErr);
+          finish(true, playErr);
+        });
+      });
+    } catch (err: any) {
+      if (mySessionId !== this.streamSessionId || controller.signal.aborted || err?.code === 'ABORTED') {
+        return;
+      }
+      console.warn('Gemini native TTS unavailable, using silent browser fallback:', err?.status || err?.code);
+      if (options.allowBrowserFallback !== false && this.isSpeechSynthesisSupported()) {
+        this.speak(trimmed, options);
+      } else {
+        this.isSpeaking = false;
+        options.onEnd?.();
+      }
     }
   }
 }

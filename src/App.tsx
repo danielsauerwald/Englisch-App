@@ -165,6 +165,7 @@ export default function App() {
         {currentTab === 'car' && (
           <CarModeScreen
             settings={settings}
+            onUpdateSettings={handleSaveSettings}
             onFinishSession={handleFinishSession}
             onExitWithoutSave={() => setCurrentTab('setup')}
           />

@@ -6,6 +6,20 @@ export type CorrectionMode = 'free' | 'gentle' | 'strict';
 
 export type TranslationMode = 'english_only' | 'with_translation' | 'on_demand';
 
+export type AiVoiceName = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Aoede';
+
+export const AI_VOICE_OPTIONS: ReadonlyArray<{
+  id: AiVoiceName;
+  label: string;
+  description: string;
+}> = [
+  { id: 'Kore', label: 'Kore', description: 'Klar & warm (Standard)' },
+  { id: 'Puck', label: 'Puck', description: 'Lebendig & freundlich' },
+  { id: 'Charon', label: 'Charon', description: 'Ruhig & tief' },
+  { id: 'Fenrir', label: 'Fenrir', description: 'Prägnant & deutlich' },
+  { id: 'Aoede', label: 'Aoede', description: 'Sanft & natürlich' },
+];
+
 export interface UserSettings {
   level: CEFRLevel;
   durationMinutes: number;
@@ -13,8 +27,9 @@ export interface UserSettings {
   customTopic: string;
   correctionMode: CorrectionMode;
   translationMode: TranslationMode;
+  aiVoice: AiVoiceName;
   voiceURI: string | null;
-  speechRate: number; // 0.7 - 1.3
+  speechRate: number; // 0.6 - 1.4
 }
 
 export interface ConversationMessage {

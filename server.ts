@@ -8,6 +8,7 @@ import {
   processChat,
   processChatStream,
   processEvaluation,
+  synthesizeSpeech,
 } from './src/server/geminiService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -68,11 +69,13 @@ async function startServer() {
         const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
         const retryable = error instanceof GeminiServiceError ? error.retryable : true;
         const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
+        const modelsCalled = error instanceof GeminiServiceError ? error.modelsCalled : undefined;
         sendEvent('error', {
           status,
           code,
           retryable,
           attempts,
+          modelsCalled,
           message: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
         });
       }
@@ -80,6 +83,34 @@ async function startServer() {
       if (!res.writableEnded) {
         res.end();
       }
+    }
+  });
+
+  // Native Gemini TTS endpoint (natural voice output via v1beta Interactions API)
+  app.post('/api/tts', async (req, res) => {
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    try {
+      const result = await synthesizeSpeech(req.body, controller.signal);
+      res.json(result);
+    } catch (error: any) {
+      if (res.writableEnded) return;
+      const status = error instanceof GeminiServiceError ? error.status : 500;
+      const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
+      const retryable = error instanceof GeminiServiceError ? error.retryable : true;
+      const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
+      const modelsCalled = error instanceof GeminiServiceError ? error.modelsCalled : undefined;
+      res.status(status).json({
+        error: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
+        status,
+        code,
+        retryable,
+        attempts,
+        modelsCalled,
+      });
     }
   });
 
@@ -99,12 +130,14 @@ async function startServer() {
       const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
       const retryable = error instanceof GeminiServiceError ? error.retryable : true;
       const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
+      const modelsCalled = error instanceof GeminiServiceError ? error.modelsCalled : undefined;
       res.status(status).json({
         error: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
         status,
         code,
         retryable,
         attempts,
+        modelsCalled,
       });
     }
   });
@@ -125,12 +158,14 @@ async function startServer() {
       const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
       const retryable = error instanceof GeminiServiceError ? error.retryable : true;
       const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
+      const modelsCalled = error instanceof GeminiServiceError ? error.modelsCalled : undefined;
       res.status(status).json({
         error: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
         status,
         code,
         retryable,
         attempts,
+        modelsCalled,
       });
     }
   });

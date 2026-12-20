@@ -22,6 +22,8 @@ import {
   TopicMode,
   CorrectionMode,
   TranslationMode,
+  AiVoiceName,
+  AI_VOICE_OPTIONS,
 } from '../types/index.ts';
 import { speechService } from '../services/speechService.ts';
 
@@ -37,19 +39,11 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
   onStartDrive,
 }) => {
   const [current, setCurrent] = useState<UserSettings>(settings);
-  const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [isPlayingTestVoice, setIsPlayingTestVoice] = useState(false);
 
   useEffect(() => {
     setCurrent(settings);
   }, [settings]);
-
-  useEffect(() => {
-    speechService.getAvailableVoices().then((voices) => {
-      const enVoices = speechService.getEnglishVoices(voices);
-      setAvailableVoices(enVoices.length > 0 ? enVoices : voices);
-    });
-  }, []);
 
   const updateSetting = <K extends keyof UserSettings>(key: K, value: UserSettings[K]) => {
     const updated = { ...current, [key]: value };
@@ -59,9 +53,11 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
 
   const handleTestVoice = () => {
     setIsPlayingTestVoice(true);
-    speechService.speak(
+    speechService.speakNatural(
       `Hello! I will be your English co-pilot for this drive at ${current.level} level. Are you ready?`,
       {
+        aiVoice: current.aiVoice,
+        level: current.level,
         voiceURI: current.voiceURI,
         rate: current.speechRate,
         onEnd: () => setIsPlayingTestVoice(false),
@@ -485,18 +481,19 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          {/* Voice selector */}
+          {/* Natural Gemini AI Voice selector */}
           <div className="space-y-1.5">
-            <label className="block text-xs font-bold text-slate-300">Englische Systemstimme:</label>
+            <label className="block text-xs font-bold text-slate-300">
+              Natürliche KI-Stimme (Englisch):
+            </label>
             <select
-              value={current.voiceURI || ''}
-              onChange={(e) => updateSetting('voiceURI', e.target.value || null)}
+              value={current.aiVoice || 'Kore'}
+              onChange={(e) => updateSetting('aiVoice', e.target.value as AiVoiceName)}
               className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-cyan-400"
             >
-              <option value="">Standard (System Voice)</option>
-              {availableVoices.map((v) => (
-                <option key={v.voiceURI} value={v.voiceURI}>
-                  {v.name} ({v.lang})
+              {AI_VOICE_OPTIONS.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.label} – {v.description}
                 </option>
               ))}
             </select>
