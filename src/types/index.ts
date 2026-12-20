@@ -20,6 +20,7 @@ export interface UserSettings {
   aiVoice: AiVoiceName;
   voiceURI: string | null;
   speechRate: number; // 0.6 - 1.4
+  allowBargeIn: boolean; // Standard: false (Echo-Schutz)
 }
 
 export interface ConversationMessage {

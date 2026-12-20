@@ -521,6 +521,47 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Toggle: Unterbrechen erlauben (Standard: AUS für Echo-Schutz) */}
+        <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-4">
+          <div className="space-y-0.5">
+            <div className="text-xs font-bold text-white flex items-center gap-2">
+              <span>Unterbrechen erlauben</span>
+              <span
+                className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                  current.allowBargeIn
+                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                    : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                }`}
+              >
+                {current.allowBargeIn ? 'AN' : 'AUS (Standard)'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              {current.allowBargeIn
+                ? 'Du kannst der KI ab 1,5 s nach Start ins Wort fallen (mind. 0,7 s deutlich lauter sprechen, mit Echo-Filter).'
+                : 'Empfohlen für Lautsprecher & Bluetooth: Die KI spricht immer zu Ende und hört 0,3 s danach automatisch zu.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={Boolean(current.allowBargeIn)}
+            aria-label="Unterbrechen erlauben"
+            onClick={() => updateSetting('allowBargeIn', !current.allowBargeIn)}
+            className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition cursor-pointer border ${
+              current.allowBargeIn
+                ? 'bg-cyan-500 border-cyan-400'
+                : 'bg-slate-800 border-slate-700'
+            }`}
+          >
+            <span
+              className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${
+                current.allowBargeIn ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
       </section>
 
       {/* Floating Action Button at Bottom */}

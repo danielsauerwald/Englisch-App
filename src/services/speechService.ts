@@ -6,6 +6,7 @@ declare global {
   interface Window {
     SpeechRecognition: any;
     webkitSpeechRecognition: any;
+    webkitAudioContext?: typeof AudioContext;
   }
 }
 
@@ -23,12 +24,22 @@ export interface VoiceCommandDetection {
   cleanTranscript: string;
 }
 
+export interface BargeInDetails {
+  reason: 'voice_sustained_volume' | 'voice_transcript' | 'manual_button';
+  recognizedText: string;
+  volume: number;
+  outputBaselineVolume: number;
+  sustainedMs: number;
+  msSinceSpeechStart: number;
+  timestamp: string;
+}
+
 export interface RecognitionCallbacks {
   onInterim: (text: string) => void;
   onFinal: (text: string) => void;
   onStateChange: (isListening: boolean) => void;
   onError: (error: string) => void;
-  onBargeIn?: () => void;
+  onBargeIn?: (details: BargeInDetails) => void;
 }
 
 export interface SpeakOptions {
@@ -51,6 +62,13 @@ interface QueuedChunk {
   options: SpeakOptions;
 }
 
+// Echo protection & robust barge-in tuning constants
+const POST_SPEECH_RESUME_MS = 300; // Wait ~300ms after TTS ends before re-enabling recognition
+const BARGE_IN_GRACE_MS = 1500; // Never interrupt during the first 1.5s of TTS playback
+const BARGE_IN_SUSTAINED_MS = 700; // User must speak continuously for >= 700ms above output level
+const BARGE_IN_GAP_TOLERANCE_MS = 180; // Allow brief consonant gaps within sustained speech
+const TRAILING_ECHO_WINDOW_MS = 900; // Filter residual room/Bluetooth echo right after TTS ends
+
 class SpeechService {
   private recognition: any = null;
   private recognitionCallbacks: RecognitionCallbacks | null = null;
@@ -60,6 +78,27 @@ class SpeechService {
   private isIntentionalAbort: boolean = false;
   private autoListenEnabled: boolean = true;
   private restartTimeout: ReturnType<typeof setTimeout> | null = null;
+  private bargeInGraceTimeout: ReturnType<typeof setTimeout> | null = null;
+
+  // Barge-in & Echo-Protection state (default: OFF to prevent speaker/Bluetooth echo cutoffs)
+  private allowBargeIn: boolean = false;
+  private speechStartedAt: number = 0;
+  private postSpeechIgnoreUntil: number = 0;
+  private currentSpokenText: string = '';
+  private recentSpokenText: string = '';
+  private recentSpokenUntil: number = 0;
+
+  // Echo-cancelled microphone stream & RMS volume analyser
+  private micStream: MediaStream | null = null;
+  private audioContext: AudioContext | null = null;
+  private analyserNode: AnalyserNode | null = null;
+  private analyserData: Float32Array<ArrayBuffer> | null = null;
+  private volumePollInterval: ReturnType<typeof setInterval> | null = null;
+  private currentMicRms: number = 0;
+  private ttsEchoBaselineRms: number = 0.015;
+  private sustainedLoudStartAt: number | null = null;
+  private lastLoudSampleAt: number = 0;
+  private pendingBargeInText: string = '';
 
   // Native Gemini Audio Playback state
   private activeAudio: HTMLAudioElement | null = null;
@@ -77,7 +116,10 @@ class SpeechService {
   private hasNotifiedStreamStart: boolean = false;
 
   public isSpeechRecognitionSupported(): boolean {
-    return typeof window !== 'undefined' && Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+    return (
+      typeof window !== 'undefined' &&
+      Boolean(window.SpeechRecognition || window.webkitSpeechRecognition)
+    );
   }
 
   public isSpeechSynthesisSupported(): boolean {
@@ -88,12 +130,331 @@ class SpeechService {
     return this.isAudioReady;
   }
 
-  public setAutoListen(enabled: boolean) {
+  public setAutoListen(enabled: boolean): void {
     this.autoListenEnabled = enabled;
   }
 
+  public setAllowBargeIn(enabled: boolean): void {
+    this.allowBargeIn = Boolean(enabled);
+    if (!this.allowBargeIn && this.isSpeakingAudio()) {
+      // Immediately pause recognition if barge-in was switched off mid-playback
+      if (this.bargeInGraceTimeout) {
+        clearTimeout(this.bargeInGraceTimeout);
+        this.bargeInGraceTimeout = null;
+      }
+      this.sustainedLoudStartAt = null;
+      this.pendingBargeInText = '';
+      this.abortListening();
+    }
+  }
+
+  public getAllowBargeIn(): boolean {
+    return this.allowBargeIn;
+  }
+
+  public getCurrentMicVolume(): number {
+    return this.currentMicRms;
+  }
+
+  public getOutputBaselineVolume(): number {
+    return this.ttsEchoBaselineRms;
+  }
+
+  public getMsSinceSpeechStart(): number {
+    return this.speechStartedAt > 0 ? Math.max(0, Date.now() - this.speechStartedAt) : 0;
+  }
+
   /**
-   * Ensures TTS voices are loaded before streaming chunks start playing.
+   * Opens the microphone with browser hardware echo cancellation, noise suppression,
+   * and auto gain control, and monitors live RMS volume for robust barge-in detection.
+   */
+  public async initEchoCancelledMic(): Promise<boolean> {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      return false;
+    }
+
+    if (this.micStream && this.micStream.active) {
+      if (this.audioContext && this.audioContext.state === 'suspended') {
+        this.audioContext.resume().catch(() => {});
+      }
+      return true;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+
+      this.micStream = stream;
+
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 1024;
+        analyser.smoothingTimeConstant = 0.2;
+        source.connect(analyser);
+
+        this.audioContext = ctx;
+        this.analyserNode = analyser;
+        this.analyserData = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+
+        this.startVolumeMonitor();
+      }
+
+      console.info('[Mikrofon] Echo-Unterdrückung aktiv (echoCancellation, noiseSuppression, autoGainControl).');
+      return true;
+    } catch (err) {
+      console.warn('[Mikrofon] getUserMedia mit Echo-Unterdrückung nicht verfügbar:', err);
+      return false;
+    }
+  }
+
+  public releaseMicMonitor(): void {
+    if (this.volumePollInterval) {
+      clearInterval(this.volumePollInterval);
+      this.volumePollInterval = null;
+    }
+    if (this.micStream) {
+      this.micStream.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      });
+      this.micStream = null;
+    }
+    if (this.audioContext) {
+      this.audioContext.close().catch(() => {});
+      this.audioContext = null;
+    }
+    this.analyserNode = null;
+    this.analyserData = null;
+    this.currentMicRms = 0;
+    this.sustainedLoudStartAt = null;
+    this.pendingBargeInText = '';
+  }
+
+  private startVolumeMonitor(): void {
+    if (this.volumePollInterval) {
+      clearInterval(this.volumePollInterval);
+    }
+
+    this.volumePollInterval = setInterval(() => {
+      if (!this.analyserNode || !this.analyserData) return;
+
+      this.analyserNode.getFloatTimeDomainData(this.analyserData);
+      let sumSquares = 0;
+      for (let i = 0; i < this.analyserData.length; i++) {
+        const sample = this.analyserData[i];
+        sumSquares += sample * sample;
+      }
+      const rms = Math.sqrt(sumSquares / this.analyserData.length);
+      this.currentMicRms = rms;
+
+      if (!this.isSpeakingAudio()) {
+        this.sustainedLoudStartAt = null;
+        return;
+      }
+
+      const now = Date.now();
+      const msSinceStart = now - this.speechStartedAt;
+
+      // First 1.5s grace period: never interrupt, calibrate speaker echo baseline instead
+      if (msSinceStart < BARGE_IN_GRACE_MS) {
+        this.ttsEchoBaselineRms = Math.max(this.ttsEchoBaselineRms * 0.92, rms);
+        this.sustainedLoudStartAt = null;
+        return;
+      }
+
+      if (!this.allowBargeIn) {
+        this.sustainedLoudStartAt = null;
+        return;
+      }
+
+      // Dynamic volume threshold clearly above speaker/Bluetooth echo floor
+      const volumeThreshold = Math.max(0.055, this.ttsEchoBaselineRms * 1.85 + 0.025);
+
+      if (rms >= volumeThreshold) {
+        if (this.sustainedLoudStartAt === null) {
+          this.sustainedLoudStartAt = now;
+        }
+        this.lastLoudSampleAt = now;
+        const sustainedMs = now - this.sustainedLoudStartAt;
+
+        if (sustainedMs >= BARGE_IN_SUSTAINED_MS) {
+          // If speech recognition already saw text that looks like TTS echo, suppress trigger
+          if (this.pendingBargeInText && this.isLikelyTtsEcho(this.pendingBargeInText)) {
+            console.info('[Barge-in Echo-Filter] Lautstärke-Trigger wegen Echo-Text ignoriert:', {
+              recognizedText: this.pendingBargeInText,
+              volume: Number(rms.toFixed(4)),
+              outputBaselineVolume: Number(this.ttsEchoBaselineRms.toFixed(4)),
+            });
+            this.sustainedLoudStartAt = null;
+            this.pendingBargeInText = '';
+            return;
+          }
+
+          this.triggerVoiceBargeIn(
+            'voice_sustained_volume',
+            this.pendingBargeInText,
+            rms,
+            sustainedMs
+          );
+        }
+      } else {
+        if (
+          this.sustainedLoudStartAt !== null &&
+          now - this.lastLoudSampleAt > BARGE_IN_GAP_TOLERANCE_MS
+        ) {
+          this.sustainedLoudStartAt = null;
+        }
+        // Track gentle baseline drift while speaker plays without loud user voice
+        this.ttsEchoBaselineRms = Math.max(0.01, this.ttsEchoBaselineRms * 0.95 + rms * 0.05);
+      }
+    }, 50);
+  }
+
+  private normalizeWords(text: string): string[] {
+    return text
+      .toLowerCase()
+      .replace(/[^a-zäöüß0-9\s]/gi, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 2);
+  }
+
+  /**
+   * Echo-Filter: returns true if recognized text contains words from the currently
+   * (or very recently) spoken TTS sentence, preventing self-interruption from speakers/Bluetooth.
+   */
+  private isLikelyTtsEcho(recognizedText: string, includeRecentWindow = false): boolean {
+    const cleanRecognized = recognizedText.trim();
+    if (!cleanRecognized) return false;
+
+    // Never filter out explicit German/English voice commands after playback
+    if (!this.isSpeakingAudio() && this.detectVoiceCommand(cleanRecognized)) {
+      return false;
+    }
+
+    const referenceText = this.currentSpokenText
+      ? this.currentSpokenText
+      : includeRecentWindow && Date.now() <= this.recentSpokenUntil
+      ? this.recentSpokenText
+      : '';
+
+    if (!referenceText) return false;
+
+    const spokenWords = new Set(this.normalizeWords(referenceText));
+    if (spokenWords.size === 0) return false;
+
+    const recognizedWords = this.normalizeWords(cleanRecognized);
+    if (recognizedWords.length === 0) return false;
+
+    const matchedWords = recognizedWords.filter((w) => spokenWords.has(w));
+    const hasSignificantMatch = matchedWords.some((w) => w.length >= 3);
+    const overlapRatio = matchedWords.length / recognizedWords.length;
+
+    // During active playback: any significant word from the spoken TTS sentence indicates echo
+    if (this.isSpeakingAudio()) {
+      return hasSignificantMatch || overlapRatio >= 0.4;
+    }
+
+    // Right after playback ends: filter only high-overlap residual reverberation
+    return overlapRatio >= 0.6 && matchedWords.length >= 2;
+  }
+
+  private triggerVoiceBargeIn(
+    reason: 'voice_sustained_volume' | 'voice_transcript',
+    recognizedText: string,
+    volume: number,
+    sustainedMs: number
+  ): void {
+    const details: BargeInDetails = {
+      reason,
+      recognizedText: recognizedText.trim() || '(kein Text erkannt)',
+      volume: Number(volume.toFixed(4)),
+      outputBaselineVolume: Number(this.ttsEchoBaselineRms.toFixed(4)),
+      sustainedMs: Math.round(sustainedMs),
+      msSinceSpeechStart: this.getMsSinceSpeechStart(),
+      timestamp: new Date().toISOString(),
+    };
+
+    console.info('[Barge-in ausgelöst]', details);
+
+    this.sustainedLoudStartAt = null;
+    this.pendingBargeInText = '';
+    this.cancelSpeech();
+    this.recognitionCallbacks?.onBargeIn?.(details);
+  }
+
+  private markSpeechStarted(spokenText: string, sessionId: number): void {
+    this.isSpeaking = true;
+    this.speechStartedAt = Date.now();
+    this.currentSpokenText = spokenText;
+    this.ttsEchoBaselineRms = Math.max(0.015, this.currentMicRms);
+    this.sustainedLoudStartAt = null;
+    this.lastLoudSampleAt = 0;
+    this.pendingBargeInText = '';
+
+    // Always pause SpeechRecognition when audio output starts
+    this.abortListening();
+
+    if (this.bargeInGraceTimeout) {
+      clearTimeout(this.bargeInGraceTimeout);
+      this.bargeInGraceTimeout = null;
+    }
+
+    if (this.audioContext && this.audioContext.state === 'suspended') {
+      this.audioContext.resume().catch(() => {});
+    }
+
+    // Only if user explicitly enabled "Unterbrechen erlauben": re-enable recognition after 1.5s grace period
+    if (this.allowBargeIn && this.autoListenEnabled) {
+      this.bargeInGraceTimeout = setTimeout(() => {
+        if (
+          sessionId === this.streamSessionId &&
+          this.isSpeakingAudio() &&
+          this.allowBargeIn &&
+          this.autoListenEnabled
+        ) {
+          this.startListening(true);
+        }
+      }, BARGE_IN_GRACE_MS);
+    }
+  }
+
+  private markSpeechEnded(resumeListening = true): void {
+    if (this.bargeInGraceTimeout) {
+      clearTimeout(this.bargeInGraceTimeout);
+      this.bargeInGraceTimeout = null;
+    }
+
+    this.isSpeaking = false;
+    this.recentSpokenText = this.currentSpokenText;
+    this.recentSpokenUntil = Date.now() + TRAILING_ECHO_WINDOW_MS;
+    this.currentSpokenText = '';
+    this.sustainedLoudStartAt = null;
+    this.pendingBargeInText = '';
+    this.postSpeechIgnoreUntil = Date.now() + POST_SPEECH_RESUME_MS;
+
+    if (this.restartTimeout) clearTimeout(this.restartTimeout);
+    if (resumeListening && this.autoListenEnabled) {
+      this.restartTimeout = setTimeout(() => {
+        if (!this.isSpeakingAudio() && this.autoListenEnabled) {
+          this.startListening();
+        }
+      }, POST_SPEECH_RESUME_MS);
+    }
+  }
+
+  /**
+   * Ensures TTS voices are loaded before playback.
    * Resolves within max 350ms so browsers without onvoiceschanged never block.
    */
   public ensureAudioReady(): Promise<void> {
@@ -111,7 +472,6 @@ class SpeechService {
         resolved = true;
         this.isAudioReady = true;
         resolve();
-        // Flush any streaming chunks buffered while audio was initializing
         if (this.speechQueue.length > 0 && !this.isSpeaking) {
           this.drainNextChunk(this.streamSessionId);
         }
@@ -228,7 +588,9 @@ class SpeechService {
   }
 
   public isSpeakingAudio(): boolean {
-    const isNativePlaying = Boolean(this.activeAudio && !this.activeAudio.paused && !this.activeAudio.ended);
+    const isNativePlaying = Boolean(
+      this.activeAudio && !this.activeAudio.paused && !this.activeAudio.ended
+    );
     return (
       this.isSpeaking ||
       isNativePlaying ||
@@ -257,7 +619,6 @@ class SpeechService {
       return;
     }
 
-    // Tear down any previous instance cleanly
     if (this.recognition) {
       this.abortListening();
     }
@@ -274,18 +635,19 @@ class SpeechService {
       this.recognitionCallbacks?.onStateChange(true);
     };
 
-    // Barge-in: immediately cancel AI speech & stream queue if user starts speaking
+    // Never blind-interrupt on onspeechstart (causes instant speaker/Bluetooth echo cutoffs)
     this.recognition.onspeechstart = () => {
-      if (this.isSpeakingAudio()) {
-        this.cancelSpeech();
-        this.recognitionCallbacks?.onBargeIn?.();
+      if (this.isSpeakingAudio() || Date.now() < this.postSpeechIgnoreUntil) {
+        return;
       }
     };
 
     this.recognition.onresult = (event: any) => {
-      if (this.isSpeakingAudio()) {
-        this.cancelSpeech();
-        this.recognitionCallbacks?.onBargeIn?.();
+      const now = Date.now();
+
+      // Ignore any buffered/residual recognition input during the 300ms post-speech cooldown
+      if (now < this.postSpeechIgnoreUntil) {
+        return;
       }
 
       let interim = '';
@@ -298,6 +660,53 @@ class SpeechService {
         } else {
           interim += result[0].transcript;
         }
+      }
+
+      const combined = (final || interim).trim();
+      if (!combined) return;
+
+      // While TTS is playing: strictly guard against echo
+      if (this.isSpeakingAudio()) {
+        if (!this.allowBargeIn) {
+          return;
+        }
+
+        const msSinceStart = now - this.speechStartedAt;
+        if (msSinceStart < BARGE_IN_GRACE_MS) {
+          return;
+        }
+
+        if (this.isLikelyTtsEcho(combined)) {
+          console.info('[Barge-in Echo-Filter] Erkannter TTS-Echo-Text ignoriert:', {
+            recognizedText: combined,
+            volume: Number(this.currentMicRms.toFixed(4)),
+            msSinceSpeechStart: msSinceStart,
+          });
+          return;
+        }
+
+        this.pendingBargeInText = combined;
+
+        // Require sustained user speech (>= 700ms) AND volume clearly above output baseline
+        const volumeThreshold = Math.max(0.055, this.ttsEchoBaselineRms * 1.85 + 0.025);
+        const sustainedMs =
+          this.sustainedLoudStartAt !== null ? now - this.sustainedLoudStartAt : 0;
+
+        if (sustainedMs >= BARGE_IN_SUSTAINED_MS && this.currentMicRms >= volumeThreshold) {
+          this.triggerVoiceBargeIn('voice_transcript', combined, this.currentMicRms, sustainedMs);
+          if (interim) this.recognitionCallbacks?.onInterim(interim);
+          if (final) this.recognitionCallbacks?.onFinal(final.trim());
+        }
+        return;
+      }
+
+      // Filter trailing room/Bluetooth reverberation right after playback ends
+      if (this.isLikelyTtsEcho(combined, true)) {
+        console.info('[Echo-Filter] Nachhall-Text ignoriert:', {
+          recognizedText: combined,
+          timestamp: new Date().toISOString(),
+        });
+        return;
       }
 
       if (interim) {
@@ -322,18 +731,20 @@ class SpeechService {
     this.recognition.onend = () => {
       this.isRecognitionActive = false;
       this.recognitionCallbacks?.onStateChange(false);
-      // Auto-restart if listening should stay active
+
       if (!this.isIntentionalAbort && this.autoListenEnabled && !this.isSpeakingAudio()) {
         if (this.restartTimeout) clearTimeout(this.restartTimeout);
         this.restartTimeout = setTimeout(() => {
-          this.startListening();
-        }, 300);
+          if (!this.isSpeakingAudio() && this.autoListenEnabled) {
+            this.startListening();
+          }
+        }, POST_SPEECH_RESUME_MS);
       }
     };
   }
 
   public startListening(force = false): void {
-    if (this.isSpeaking && !force) {
+    if (this.isSpeakingAudio() && (!force || !this.allowBargeIn)) {
       return;
     }
     if (this.recognition && !this.isRecognitionActive) {
@@ -406,6 +817,10 @@ class SpeechService {
       clearTimeout(this.restartTimeout);
       this.restartTimeout = null;
     }
+    if (this.bargeInGraceTimeout) {
+      clearTimeout(this.bargeInGraceTimeout);
+      this.bargeInGraceTimeout = null;
+    }
 
     this.cleanupActiveAudio();
 
@@ -414,6 +829,9 @@ class SpeechService {
       this.currentUtterance = null;
     }
     this.isSpeaking = false;
+    this.currentSpokenText = '';
+    this.sustainedLoudStartAt = null;
+    this.pendingBargeInText = '';
   }
 
   private pickVoice(voiceURI?: string | null, lang?: string): SpeechSynthesisVoice | null {
@@ -441,10 +859,6 @@ class SpeechService {
     );
   }
 
-  /**
-   * Begins a streaming playback session. Chunks are buffered until ensureAudioReady()
-   * has reached Ready-State, then played sequentially without cutting off mid-sentence.
-   */
   public beginStreamSession(callbacks: {
     onPlaybackStart?: () => void;
     onPlaybackEnd?: () => void;
@@ -458,9 +872,6 @@ class SpeechService {
     return this.streamSessionId;
   }
 
-  /**
-   * Enqueues a streamed sentence chunk. Plays only once Audio Ready-State is achieved.
-   */
   public enqueueStreamChunk(
     sessionId: number,
     text: string,
@@ -469,24 +880,17 @@ class SpeechService {
     if (sessionId !== this.streamSessionId) return;
     const trimmed = text.trim();
     if (!trimmed) return;
-
     if (!this.isSpeechSynthesisSupported()) return;
 
     this.speechQueue.push({ text: trimmed, options });
-
-    // Only play once Ready-State is confirmed
     if (this.isAudioReady && !this.isSpeaking) {
       this.drainNextChunk(sessionId);
     }
   }
 
-  /**
-   * Signals that no more streamed text chunks will arrive for this turn.
-   */
   public endStreamSession(sessionId: number): void {
     if (sessionId !== this.streamSessionId) return;
     this.streamActive = false;
-
     if (!this.isSpeaking && this.speechQueue.length === 0) {
       this.finishStreamPlayback(sessionId);
     }
@@ -498,14 +902,8 @@ class SpeechService {
     this.onStreamPlaybackStart = undefined;
     this.onStreamPlaybackEnd = undefined;
     this.hasNotifiedStreamStart = false;
+    this.markSpeechEnded(true);
     onEnd?.();
-
-    if (this.restartTimeout) clearTimeout(this.restartTimeout);
-    this.restartTimeout = setTimeout(() => {
-      if (!this.isSpeaking && this.autoListenEnabled) {
-        this.startListening();
-      }
-    }, 350);
   }
 
   private drainNextChunk(sessionId: number): void {
@@ -522,7 +920,6 @@ class SpeechService {
       return;
     }
 
-    // Abort mic right before the first spoken chunk of this turn begins
     if (!this.hasNotifiedStreamStart) {
       this.abortListening();
       window.speechSynthesis.cancel();
@@ -541,18 +938,12 @@ class SpeechService {
 
     utterance.onstart = () => {
       if (sessionId !== this.streamSessionId) return;
-      this.isSpeaking = true;
       if (!this.hasNotifiedStreamStart) {
         this.hasNotifiedStreamStart = true;
+        this.markSpeechStarted(next.text, sessionId);
         this.onStreamPlaybackStart?.();
-
-        // Allow hands-free barge-in shortly after TTS begins
-        if (this.restartTimeout) clearTimeout(this.restartTimeout);
-        this.restartTimeout = setTimeout(() => {
-          if (sessionId === this.streamSessionId && this.isSpeaking && this.autoListenEnabled) {
-            this.startListening(true);
-          }
-        }, 350);
+      } else {
+        this.currentSpokenText = `${this.currentSpokenText} ${next.text}`.trim();
       }
     };
 
@@ -573,7 +964,7 @@ class SpeechService {
   }
 
   /**
-   * Single-shot speak for voice commands, translations, and vocabulary playback.
+   * Single-shot browser TTS fallback.
    */
   public speak(text: string, options: SpeakOptions = {}): void {
     if (!this.isSpeechSynthesisSupported()) {
@@ -584,6 +975,7 @@ class SpeechService {
     const runSpeak = () => {
       this.abortListening();
       this.cancelSpeech();
+      const mySessionId = this.streamSessionId;
 
       const utterance = new SpeechSynthesisUtterance(text);
       this.currentUtterance = utterance;
@@ -595,32 +987,20 @@ class SpeechService {
       if (voice) utterance.voice = voice;
 
       utterance.onstart = () => {
-        this.isSpeaking = true;
+        if (mySessionId !== this.streamSessionId) return;
+        this.markSpeechStarted(text, mySessionId);
         options.onStart?.();
-
-        if (this.restartTimeout) clearTimeout(this.restartTimeout);
-        this.restartTimeout = setTimeout(() => {
-          if (this.isSpeaking && this.autoListenEnabled) {
-            this.startListening(true);
-          }
-        }, 350);
       };
 
       const done = (isErr = false, err?: any) => {
-        this.isSpeaking = false;
+        if (mySessionId !== this.streamSessionId) return;
         this.currentUtterance = null;
+        this.markSpeechEnded(true);
         if (isErr) {
           options.onError?.(err);
         } else {
           options.onEnd?.();
         }
-
-        if (this.restartTimeout) clearTimeout(this.restartTimeout);
-        this.restartTimeout = setTimeout(() => {
-          if (!this.isSpeaking && this.autoListenEnabled) {
-            this.startListening();
-          }
-        }, 350);
       };
 
       utterance.onend = () => done(false);
@@ -641,7 +1021,8 @@ class SpeechService {
 
   /**
    * Primary natural audio playback using Gemini native TTS (/api/tts, audio/wav).
-   * Falls back silently to browser speechSynthesis ONLY if Gemini audio is unavailable.
+   * Pauses SpeechRecognition during playback and resumes ~300ms after audio ends
+   * (or after 1.5s grace period with sustained volume + echo filter when allowBargeIn is enabled).
    */
   public async speakNatural(text: string, options: NaturalSpeakOptions = {}): Promise<void> {
     const trimmed = text.trim();
@@ -650,9 +1031,12 @@ class SpeechService {
       return;
     }
 
+    // Pause recognition immediately so mic doesn't listen while TTS loads/starts
     this.abortListening();
     this.cancelSpeech();
     const mySessionId = this.streamSessionId;
+    this.isSpeaking = true;
+    this.currentSpokenText = trimmed;
 
     const controller = new AbortController();
     this.ttsAbortController = controller;
@@ -681,7 +1065,6 @@ class SpeechService {
       const blob = new Blob([bytes], { type: tts.mimeType || 'audio/wav' });
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
-      // Preserve natural voice pitch while applying user speed preference
       (audio as any).preservesPitch = true;
       audio.playbackRate = Math.max(0.7, Math.min(1.3, rate));
 
@@ -703,34 +1086,19 @@ class SpeechService {
             resolve();
             return;
           }
-          this.isSpeaking = false;
+          this.markSpeechEnded(true);
           if (isErr) {
             options.onError?.(err);
           } else {
             options.onEnd?.();
           }
-
-          if (this.restartTimeout) clearTimeout(this.restartTimeout);
-          this.restartTimeout = setTimeout(() => {
-            if (!this.isSpeaking && this.autoListenEnabled) {
-              this.startListening();
-            }
-          }, 350);
           resolve();
         };
 
         audio.onplay = () => {
           if (mySessionId !== this.streamSessionId) return;
-          this.isSpeaking = true;
+          this.markSpeechStarted(trimmed, mySessionId);
           options.onStart?.();
-
-          // Re-enable mic shortly after playback begins for hands-free barge-in
-          if (this.restartTimeout) clearTimeout(this.restartTimeout);
-          this.restartTimeout = setTimeout(() => {
-            if (mySessionId === this.streamSessionId && this.isSpeaking && this.autoListenEnabled) {
-              this.startListening(true);
-            }
-          }, 400);
         };
 
         audio.onended = () => finish(false);
@@ -742,14 +1110,21 @@ class SpeechService {
         });
       });
     } catch (err: any) {
-      if (mySessionId !== this.streamSessionId || controller.signal.aborted || err?.code === 'ABORTED') {
+      if (
+        mySessionId !== this.streamSessionId ||
+        controller.signal.aborted ||
+        err?.code === 'ABORTED'
+      ) {
         return;
       }
-      console.warn('Gemini native TTS unavailable, using silent browser fallback:', err?.status || err?.code);
+      console.warn(
+        'Gemini native TTS unavailable, using silent browser fallback:',
+        err?.status || err?.code
+      );
       if (options.allowBrowserFallback !== false && this.isSpeechSynthesisSupported()) {
         this.speak(trimmed, options);
       } else {
-        this.isSpeaking = false;
+        this.markSpeechEnded(true);
         options.onEnd?.();
       }
     }

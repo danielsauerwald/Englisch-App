@@ -15,7 +15,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { UserSettings, ConversationMessage, AiVoiceName, AI_VOICE_OPTIONS } from '../types/index.ts';
-import { speechService, VoiceCommandType } from '../services/speechService.ts';
+import { speechService, VoiceCommandType, type BargeInDetails } from '../services/speechService.ts';
 import { wakeLockService } from '../services/wakeLockService.ts';
 import {
   geminiClientService,
@@ -23,6 +23,9 @@ import {
   formatErrorDiagnostics,
   type FormattedErrorDiagnostics,
 } from '../services/geminiClientService.ts';
+
+// Snappy response turn-around (~1.1s) for fluid back-and-forth conversation
+const CONVERSATION_PAUSE_MS = 1100;
 
 interface CarModeScreenProps {
   settings: UserSettings;
@@ -72,9 +75,10 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     english: 'Bereit zum Losfahren – du kannst sofort sprechen oder kurz auf die Begrüßung warten.',
   });
 
-  // Voice & Rate Control (modifiable via dropdown, speech, or buttons; persisted immediately)
+  // Voice, Rate & Barge-In Control (persisted immediately; allowBargeIn defaults to false)
   const [selectedVoice, setSelectedVoice] = useState<AiVoiceName>(settings.aiVoice || 'Kore');
   const [currentSpeed, setCurrentSpeed] = useState<number>(settings.speechRate);
+  const [allowBargeIn, setAllowBargeIn] = useState<boolean>(Boolean(settings.allowBargeIn));
   const [statusMessage, setStatusMessage] = useState<string>('Bereit – du kannst sprechen');
   const [commandFeedback, setCommandFeedback] = useState<string | null>(null);
 
@@ -107,6 +111,27 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     selectedVoiceRef.current = selectedVoice;
   }, [selectedVoice]);
 
+  const allowBargeInRef = useRef<boolean>(allowBargeIn);
+  useEffect(() => {
+    allowBargeInRef.current = allowBargeIn;
+    speechService.setAllowBargeIn(allowBargeIn);
+  }, [allowBargeIn]);
+
+  const handleToggleAllowBargeIn = useCallback(() => {
+    const next = !allowBargeInRef.current;
+    setAllowBargeIn(next);
+    allowBargeInRef.current = next;
+    speechService.setAllowBargeIn(next);
+    onUpdateSettings({
+      ...settings,
+      aiVoice: selectedVoiceRef.current,
+      speechRate: currentSpeedRef.current,
+      allowBargeIn: next,
+    });
+    setCommandFeedback(next ? 'Unterbrechen: AN' : 'Unterbrechen: AUS (Echo-Schutz)');
+    setTimeout(() => setCommandFeedback(null), 2200);
+  }, [onUpdateSettings, settings]);
+
   const handleSelectVoice = useCallback(
     (voice: AiVoiceName) => {
       setSelectedVoice(voice);
@@ -115,6 +140,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         ...settings,
         aiVoice: voice,
         speechRate: currentSpeedRef.current,
+        allowBargeIn: allowBargeInRef.current,
       });
       setCommandFeedback(`Stimme: ${voice}`);
       setTimeout(() => setCommandFeedback(null), 2000);
@@ -133,18 +159,22 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   const isAiThinking = sessionPhase === 'thinking';
   const isAiSpeaking = sessionPhase === 'speaking';
 
-  // Wake Lock & Lifecycle Cleanup
+  // Wake Lock, Echo-Cancelled Mic & Lifecycle Cleanup
   useEffect(() => {
     wakeLockService.acquire();
     speechService.setAutoListen(true);
+    speechService.setAllowBargeIn(Boolean(settings.allowBargeIn));
+    speechService.initEchoCancelledMic();
 
     return () => {
       activeRequestAbortRef.current?.abort();
       wakeLockService.release();
       speechService.cancelSpeech();
       speechService.abortListening();
+      speechService.releaseMicMonitor();
       speechService.setAutoListen(false);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Format time mm:ss
@@ -173,6 +203,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     activeRequestAbortRef.current?.abort();
     speechService.cancelSpeech();
     speechService.abortListening();
+    speechService.releaseMicMonitor();
     speechService.setAutoListen(false);
     const elapsedMinutes = Math.max(
       1,
@@ -465,26 +496,53 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     [handleWrapUpAndFinish, lastAiResponse, onUpdateSettings, sendToGemini, settings, speakAiText]
   );
 
-  // Barge-In handler: immediately stops TTS & any in-flight stream and listens
-  const triggerBargeIn = useCallback(() => {
+  // Barge-In handler: logs trigger cause and stops TTS & in-flight stream cleanly
+  const triggerBargeIn = useCallback((details?: BargeInDetails, isManual = false) => {
     const wasActive =
       speechService.isSpeakingAudio() ||
       sessionPhaseRef.current === 'speaking' ||
       sessionPhaseRef.current === 'initializing' ||
       sessionPhaseRef.current === 'thinking';
 
-    if (wasActive) {
-      activeRequestAbortRef.current?.abort();
-      speechService.cancelSpeech();
-      setSessionPhase('ready');
-      setApiError(null);
-      setApiErrorDiag(null);
-      setStatusMessage('Unterbrochen – Höre dir zu...');
-      speechService.startListening(true);
+    if (!wasActive) return;
+
+    // If not triggered manually and barge-in toggle is OFF, never interrupt speaking audio
+    if (!isManual && !allowBargeInRef.current && (speechService.isSpeakingAudio() || sessionPhaseRef.current === 'speaking')) {
+      return;
     }
+
+    if (isManual) {
+      console.info('[Barge-in ausgelöst]', {
+        reason: 'manual_button',
+        recognizedText: '(Button getippt)',
+        volume: Number(speechService.getCurrentMicVolume().toFixed(4)),
+        outputBaselineVolume: Number(speechService.getOutputBaselineVolume().toFixed(4)),
+        sustainedMs: 0,
+        msSinceSpeechStart: speechService.getMsSinceSpeechStart(),
+        timestamp: new Date().toISOString(),
+      });
+    } else if (!details) {
+      console.info('[Barge-in ausgelöst]', {
+        reason: 'voice_transcript',
+        recognizedText: '(unbekannt)',
+        volume: Number(speechService.getCurrentMicVolume().toFixed(4)),
+        outputBaselineVolume: Number(speechService.getOutputBaselineVolume().toFixed(4)),
+        sustainedMs: 0,
+        msSinceSpeechStart: speechService.getMsSinceSpeechStart(),
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    activeRequestAbortRef.current?.abort();
+    speechService.cancelSpeech();
+    setSessionPhase('ready');
+    setApiError(null);
+    setApiErrorDiag(null);
+    setStatusMessage('Unterbrochen – Höre dir zu...');
+    speechService.startListening(true);
   }, []);
 
-  // Commit buffered speech after 3.5s silence or manual button press
+  // Commit buffered speech after brief pause (~1.1s) or manual button press
   const commitBufferedSpeech = useCallback(() => {
     clearSilenceDebounce();
     const textToSend = speechBufferRef.current.trim();
@@ -504,15 +562,15 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     sendToGemini(textToSend);
   }, [clearSilenceDebounce, handleVoiceCommand, sendToGemini]);
 
-  // Handle Interim Speech (decoupled: works even during initial greeting!)
+  // Handle Interim Speech (strictly ignores input while TTS plays if allowBargeIn is OFF)
   const handleInterimSpeech = useCallback(
     (text: string) => {
-      if (
-        sessionPhaseRef.current === 'speaking' ||
-        sessionPhaseRef.current === 'initializing' ||
-        speechService.isSpeakingAudio()
-      ) {
-        triggerBargeIn();
+      if (speechService.isSpeakingAudio() || sessionPhaseRef.current === 'speaking') {
+        return;
+      }
+      if (sessionPhaseRef.current === 'initializing') {
+        activeRequestAbortRef.current?.abort();
+        setSessionPhase('ready');
       }
       if (apiError) {
         setApiError(null);
@@ -522,18 +580,18 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       setInterimTranscript(text);
       clearSilenceDebounce();
     },
-    [apiError, clearSilenceDebounce, triggerBargeIn]
+    [apiError, clearSilenceDebounce]
   );
 
-  // Handle Final Speech Chunk (accumulate into buffer + start 3.5s Denkpause timer)
+  // Handle Final Speech Chunk (snappy 1.1s pause for fluid conversation flow)
   const handleFinalSpeechChunk = useCallback(
     (chunk: string) => {
-      if (
-        sessionPhaseRef.current === 'speaking' ||
-        sessionPhaseRef.current === 'initializing' ||
-        speechService.isSpeakingAudio()
-      ) {
-        triggerBargeIn();
+      if (speechService.isSpeakingAudio() || sessionPhaseRef.current === 'speaking') {
+        return;
+      }
+      if (sessionPhaseRef.current === 'initializing') {
+        activeRequestAbortRef.current?.abort();
+        setSessionPhase('ready');
       }
 
       if (!chunk || chunk.trim().length === 0) return;
@@ -546,7 +604,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       setApiError(null);
       setApiErrorDiag(null);
 
-      // Immediate voice commands bypass the Denkpause
+      // Immediate voice commands execute right away with zero pause
       const detected = speechService.detectVoiceCommand(newFull);
       if (detected) {
         clearSilenceDebounce();
@@ -556,28 +614,16 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         return;
       }
 
-      // Start 3.5s silence timer (Denkpause)
+      // Snappy ~1.1s pause so conversation flows naturally without sluggish delays
       clearSilenceDebounce();
-      let timeLeft = 3.5;
-      setSilenceCountdown(Math.ceil(timeLeft));
-      setStatusMessage(`Denkpause: Sende in ${Math.ceil(timeLeft)}s...`);
-
-      countdownIntervalRef.current = setInterval(() => {
-        timeLeft -= 0.5;
-        if (timeLeft <= 0) {
-          if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
-          countdownIntervalRef.current = null;
-        } else {
-          setSilenceCountdown(Math.ceil(timeLeft));
-          setStatusMessage(`Denkpause: Sende in ${Math.ceil(timeLeft)}s...`);
-        }
-      }, 500);
+      setSilenceCountdown(1);
+      setStatusMessage('Sende Antwort...');
 
       silenceTimerRef.current = setTimeout(() => {
         commitBufferedSpeech();
-      }, 3500);
+      }, CONVERSATION_PAUSE_MS);
     },
-    [clearSilenceDebounce, commitBufferedSpeech, handleVoiceCommand, triggerBargeIn]
+    [clearSilenceDebounce, commitBufferedSpeech, handleVoiceCommand]
   );
 
   // Keep SpeechRecognition callbacks continuously fresh (prevents stale React closures)
@@ -636,10 +682,10 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Toggle Pause Mic or Barge-In / Send immediately / Cancel hanging request
+  // Toggle Pause Mic or Manual Barge-In / Send immediately / Cancel hanging request
   const handleTogglePause = () => {
     if (isAiSpeaking || speechService.isSpeakingAudio() || isAiThinking) {
-      triggerBargeIn();
+      triggerBargeIn(undefined, true);
       return;
     }
 
@@ -700,6 +746,20 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
               </option>
             ))}
           </select>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={allowBargeIn}
+            onClick={handleToggleAllowBargeIn}
+            className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border transition cursor-pointer ${
+              allowBargeIn
+                ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                : 'bg-slate-800 text-slate-300 border-slate-700 hover:border-slate-600'
+            }`}
+            title="Unterbrechen erlauben (Standard: AUS zum Echo-Schutz)"
+          >
+            Unterbrechen: {allowBargeIn ? 'AN' : 'AUS'}
+          </button>
         </div>
 
         {/* Center: Drive Countdown Timer */}
@@ -768,7 +828,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
               if (apiError) {
                 handleManualRetry();
               } else if (isAiSpeaking || speechService.isSpeakingAudio() || isAiThinking) {
-                triggerBargeIn();
+                triggerBargeIn(undefined, true);
               } else if (silenceCountdown !== null || speechBufferRef.current.trim().length > 0) {
                 commitBufferedSpeech();
               } else {
@@ -863,23 +923,18 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           </span>
         </div>
 
-        {/* Denkpause Bar: Appears when speech is paused, counting down 3.5s */}
+        {/* Brief Send Confirmation Bar (~1.1s pause for fluid conversation) */}
         {silenceCountdown !== null && !isAiSpeaking && !apiError && (
-          <div className="w-full mb-3 bg-cyan-950/90 border-2 border-cyan-400/80 rounded-2xl p-3 flex items-center justify-between shadow-xl animate-pulse">
-            <div className="flex items-center gap-2.5 text-left">
-              <Clock className="w-5 h-5 text-cyan-400 shrink-0" />
-              <div>
-                <div className="text-xs font-black uppercase text-cyan-300">
-                  Denkpause aktiv: Sende in {silenceCountdown}s...
-                </div>
-                <div className="text-[11px] text-slate-300">
-                  Sprich in Ruhe weiter – oder tippe auf "Jetzt senden"
-                </div>
+          <div className="w-full mb-3 bg-cyan-950/90 border border-cyan-400/70 rounded-2xl px-3.5 py-2.5 flex items-center justify-between shadow-lg">
+            <div className="flex items-center gap-2 text-left">
+              <Sparkles className="w-4 h-4 text-cyan-400 shrink-0" />
+              <div className="text-xs font-bold text-cyan-200">
+                Antwort erkannt – sende gleich...
               </div>
             </div>
             <button
               onClick={commitBufferedSpeech}
-              className="py-2 px-3.5 rounded-xl bg-cyan-400 text-slate-950 font-black text-xs hover:bg-cyan-300 active:scale-95 transition shrink-0 ml-2 shadow cursor-pointer"
+              className="py-1.5 px-3 rounded-xl bg-cyan-400 text-slate-950 font-black text-xs hover:bg-cyan-300 active:scale-95 transition shrink-0 ml-2 shadow cursor-pointer"
             >
               Jetzt senden
             </button>

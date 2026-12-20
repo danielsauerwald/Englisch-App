@@ -14,6 +14,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   aiVoice: GEMINI_CONFIG.tts.defaultVoice,
   voiceURI: null,
   speechRate: 1.0,
+  allowBargeIn: false,
 };
 
 const INITIAL_VOCABULARY: VocabularyItem[] = [
