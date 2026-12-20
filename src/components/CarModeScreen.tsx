@@ -14,8 +14,17 @@ import {
   AlertTriangle,
   RefreshCw,
 } from 'lucide-react';
-import { UserSettings, ConversationMessage, AiVoiceName, AI_VOICE_OPTIONS } from '../types/index.ts';
-import { speechService, VoiceCommandType, type BargeInDetails } from '../services/speechService.ts';
+import {
+  UserSettings,
+  ConversationMessage,
+  AiVoiceName,
+  AI_VOICE_OPTIONS,
+} from '../types/index.ts';
+import {
+  speechService,
+  VoiceCommandType,
+  type BargeInDetails,
+} from '../services/speechService.ts';
 import { wakeLockService } from '../services/wakeLockService.ts';
 import {
   geminiClientService,
@@ -23,9 +32,6 @@ import {
   formatErrorDiagnostics,
   type FormattedErrorDiagnostics,
 } from '../services/geminiClientService.ts';
-
-// Snappy response turn-around (~1.1s) for fluid back-and-forth conversation
-const CONVERSATION_PAUSE_MS = 1100;
 
 interface CarModeScreenProps {
   settings: UserSettings;
@@ -59,26 +65,29 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   const [apiError, setApiError] = useState<string | null>(null);
   const [apiErrorDiag, setApiErrorDiag] = useState<FormattedErrorDiagnostics | null>(null);
 
-  // 3.5s Denkpause (Extended thinking buffer before sending to Gemini)
-  const [silenceCountdown, setSilenceCountdown] = useState<number | null>(null);
+  // Configurable pause after speaking so user can still add a thought
+  const [isWaitingToSend, setIsWaitingToSend] = useState(false);
   const [bufferedUserSpeech, setBufferedUserSpeech] = useState<string>('');
   const speechBufferRef = useRef<string>('');
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const countdownIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Non-blocking initial UI text so "Starting conversation..." never blocks the cockpit
+  // Non-blocking initial UI text
   const [lastAiResponse, setLastAiResponse] = useState<{
     english: string;
     german?: string;
     correctionFeedback?: string;
   }>({
-    english: 'Bereit zum Losfahren – du kannst sofort sprechen oder kurz auf die Begrüßung warten.',
+    english:
+      'Bereit zum Losfahren – du kannst sofort sprechen oder kurz auf die Begrüßung warten.',
   });
 
-  // Voice, Rate & Barge-In Control (persisted immediately; allowBargeIn defaults to false)
+  // Voice, Rate, Response Pause & Barge-In Control
   const [selectedVoice, setSelectedVoice] = useState<AiVoiceName>(settings.aiVoice || 'Kore');
   const [currentSpeed, setCurrentSpeed] = useState<number>(settings.speechRate);
   const [allowBargeIn, setAllowBargeIn] = useState<boolean>(Boolean(settings.allowBargeIn));
+  const [responsePauseSeconds, setResponsePauseSeconds] = useState<number>(
+    settings.responsePauseSeconds ?? 1.0
+  );
   const [statusMessage, setStatusMessage] = useState<string>('Bereit – du kannst sprechen');
   const [commandFeedback, setCommandFeedback] = useState<string | null>(null);
 
@@ -117,36 +126,14 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     speechService.setAllowBargeIn(allowBargeIn);
   }, [allowBargeIn]);
 
-  const handleToggleAllowBargeIn = useCallback(() => {
-    const next = !allowBargeInRef.current;
-    setAllowBargeIn(next);
-    allowBargeInRef.current = next;
-    speechService.setAllowBargeIn(next);
-    onUpdateSettings({
-      ...settings,
-      aiVoice: selectedVoiceRef.current,
-      speechRate: currentSpeedRef.current,
-      allowBargeIn: next,
-    });
-    setCommandFeedback(next ? 'Unterbrechen: AN' : 'Unterbrechen: AUS (Echo-Schutz)');
-    setTimeout(() => setCommandFeedback(null), 2200);
-  }, [onUpdateSettings, settings]);
-
-  const handleSelectVoice = useCallback(
-    (voice: AiVoiceName) => {
-      setSelectedVoice(voice);
-      selectedVoiceRef.current = voice;
-      onUpdateSettings({
-        ...settings,
-        aiVoice: voice,
-        speechRate: currentSpeedRef.current,
-        allowBargeIn: allowBargeInRef.current,
-      });
-      setCommandFeedback(`Stimme: ${voice}`);
-      setTimeout(() => setCommandFeedback(null), 2000);
-    },
-    [onUpdateSettings, settings]
+  const responsePauseMsRef = useRef<number>(
+    Math.max(400, Math.round((settings.responsePauseSeconds ?? 1.0) * 1000))
   );
+  useEffect(() => {
+    const clamped = Math.max(0.5, Math.min(4.0, settings.responsePauseSeconds ?? 1.0));
+    setResponsePauseSeconds(clamped);
+    responsePauseMsRef.current = Math.round(clamped * 1000);
+  }, [settings.responsePauseSeconds]);
 
   const isUserPausedRef = useRef<boolean>(false);
   useEffect(() => {
@@ -158,6 +145,56 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     setSessionPhase(next);
   }, []);
 
+  const handleToggleAllowBargeIn = useCallback(() => {
+    const next = !allowBargeInRef.current;
+    setAllowBargeIn(next);
+    allowBargeInRef.current = next;
+    speechService.setAllowBargeIn(next);
+    onUpdateSettings({
+      ...settings,
+      aiVoice: selectedVoiceRef.current,
+      speechRate: currentSpeedRef.current,
+      allowBargeIn: next,
+      responsePauseSeconds,
+    });
+    setCommandFeedback(next ? 'Unterbrechen: AN' : 'Unterbrechen: AUS');
+    setTimeout(() => setCommandFeedback(null), 2000);
+  }, [onUpdateSettings, responsePauseSeconds, settings]);
+
+  const handleSelectVoice = useCallback(
+    (voice: AiVoiceName) => {
+      setSelectedVoice(voice);
+      selectedVoiceRef.current = voice;
+      onUpdateSettings({
+        ...settings,
+        aiVoice: voice,
+        speechRate: currentSpeedRef.current,
+        allowBargeIn: allowBargeInRef.current,
+        responsePauseSeconds,
+      });
+      setCommandFeedback(`Stimme: ${voice}`);
+      setTimeout(() => setCommandFeedback(null), 1800);
+    },
+    [onUpdateSettings, responsePauseSeconds, settings]
+  );
+
+  const handleCyclePauseSeconds = useCallback(() => {
+    const presets = [0.5, 1.0, 1.5, 2.0, 3.0];
+    const currentIdx = presets.findIndex((p) => Math.abs(p - responsePauseSeconds) < 0.1);
+    const next = presets[(currentIdx + 1) % presets.length];
+    setResponsePauseSeconds(next);
+    responsePauseMsRef.current = Math.round(next * 1000);
+    onUpdateSettings({
+      ...settings,
+      aiVoice: selectedVoiceRef.current,
+      speechRate: currentSpeedRef.current,
+      allowBargeIn: allowBargeInRef.current,
+      responsePauseSeconds: next,
+    });
+    setCommandFeedback(`Antwortpause: ${next.toFixed(1)} s`);
+    setTimeout(() => setCommandFeedback(null), 1800);
+  }, [onUpdateSettings, responsePauseSeconds, settings]);
+
   useEffect(() => {
     secondsRemainingRef.current = secondsRemaining;
   }, [secondsRemaining]);
@@ -165,10 +202,11 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   const isAiThinking = sessionPhase === 'thinking';
   const isAiSpeaking = sessionPhase === 'speaking';
 
-  // Wake Lock & Lifecycle Cleanup (no parallel getUserMedia stream so Android Chrome Web Speech API has exclusive mic access)
+  // Wake Lock & Lifecycle Cleanup
   useEffect(() => {
     wakeLockService.acquire();
     speechService.setAutoListen(true);
+    speechService.setMicInputMuted(false);
     speechService.setAllowBargeIn(Boolean(settings.allowBargeIn));
 
     return () => {
@@ -194,11 +232,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       clearTimeout(silenceTimerRef.current);
       silenceTimerRef.current = null;
     }
-    if (countdownIntervalRef.current) {
-      clearInterval(countdownIntervalRef.current);
-      countdownIntervalRef.current = null;
-    }
-    setSilenceCountdown(null);
+    setIsWaitingToSend(false);
   }, []);
 
   // Wrap up & finish
@@ -236,11 +270,17 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     };
   }, [handleWrapUpAndFinish]);
 
-  // Primary natural Gemini TTS playback (browser TTS only as silent fallback if no audio arrives)
+  /**
+   * Starts natural Gemini TTS playback.
+   * Crucially, only switches UI status to "KI spricht" once audio.onplay actually begins sound,
+   * avoiding any awkward silent pause while audio is still synthesizing.
+   */
   const speakAiText = useCallback(
     (english: string, onComplete?: () => void) => {
-      updateSessionPhase('speaking');
-      setStatusMessage(`KI spricht (${selectedVoiceRef.current})...`);
+      if (sessionPhaseRef.current !== 'thinking') {
+        updateSessionPhase('thinking');
+        setStatusMessage('Antwort wird vorbereitet…');
+      }
 
       speechService.speakNatural(english, {
         aiVoice: selectedVoiceRef.current,
@@ -250,21 +290,23 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         lang: 'en-US',
         onStart: () => {
           updateSessionPhase('speaking');
-          setIsListening(false);
+          setStatusMessage(`KI spricht (${selectedVoiceRef.current})`);
         },
         onEnd: () => {
           updateSessionPhase('ready');
+          speechService.setMicInputMuted(false);
           if (!isUserPausedRef.current) {
             speechService.setAutoListen(true);
-            setStatusMessage('Höre zu (Du kannst sprechen)...');
+            setStatusMessage('Höre zu – du kannst sprechen');
           }
           onComplete?.();
         },
         onError: () => {
           updateSessionPhase('ready');
+          speechService.setMicInputMuted(false);
           if (!isUserPausedRef.current) {
             speechService.setAutoListen(true);
-            setStatusMessage('Höre zu (Du kannst sprechen)...');
+            setStatusMessage('Höre zu – du kannst sprechen');
           }
           onComplete?.();
         },
@@ -274,8 +316,8 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   );
 
   /**
-   * Streams text live from the server with explicit model fallback & AbortController timeout,
-   * then plays natural Gemini native audio using the selected AI voice and speed.
+   * Streams text live from /api/chat/stream and starts TTS synthesis immediately
+   * as soon as the English reply finishes streaming (in parallel with German translation).
    */
   const sendToGemini = useCallback(
     async (
@@ -284,7 +326,6 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       isInitialGreeting = false,
       alreadyAppendedUserMsg = false
     ) => {
-      // Cancel any superseded in-flight request cleanly
       activeRequestAbortRef.current?.abort();
       const controller = new AbortController();
       activeRequestAbortRef.current = controller;
@@ -298,14 +339,14 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         alreadyAppendedUserMsg: Boolean(userText),
       };
 
-      // Only show "Überlegt..." for active user turns; keep initial greeting non-blocking
       if (isInitialGreeting) {
         updateSessionPhase('initializing');
         setStatusMessage('Verbinde – du kannst schon sprechen');
       } else {
         updateSessionPhase('thinking');
-        setStatusMessage('KI überlegt...');
-        speechService.abortListening();
+        setStatusMessage('KI antwortet…');
+        // Soft-mute mic instead of aborting recognition -> avoids Android start/stop chime
+        speechService.setMicInputMuted(true);
       }
 
       let currentHistory = messagesRef.current;
@@ -322,6 +363,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       }
 
       const minutesLeft = Math.max(1, Math.ceil(secondsRemainingRef.current / 60));
+      let hasStartedEarlyTts = false;
 
       try {
         const data = await geminiClientService.chatStream({
@@ -336,7 +378,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           isInitial: isInitialGreeting,
           signal: controller.signal,
           onStatusUpdate: (msg: string) => {
-            if (!controller.signal.aborted) {
+            if (!controller.signal.aborted && sessionPhaseRef.current !== 'speaking') {
               setStatusMessage(msg);
             }
           },
@@ -348,6 +390,12 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
                 german: undefined,
                 correctionFeedback: undefined,
               }));
+            }
+          },
+          onEnglishComplete: (fullEnglishText: string) => {
+            if (!controller.signal.aborted && !hasStartedEarlyTts && fullEnglishText.trim()) {
+              hasStartedEarlyTts = true;
+              speakAiText(fullEnglishText.trim());
             }
           },
         });
@@ -385,14 +433,18 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         setApiError(null);
         setApiErrorDiag(null);
 
-        // Speak reply using natural Gemini AI voice (browser TTS only as silent fallback)
-        speakAiText(assistantText);
+        // If English didn't already trigger early TTS (e.g. english_only mode), start TTS now
+        if (!hasStartedEarlyTts) {
+          hasStartedEarlyTts = true;
+          speakAiText(assistantText);
+        }
       } catch (err: any) {
         if (controller.signal.aborted || err?.code === 'ABORTED') {
           return;
         }
         console.error('Gemini turn failed:', err);
         speechService.cancelSpeech();
+        speechService.setMicInputMuted(false);
         const message =
           err instanceof GeminiClientError
             ? err.message
@@ -410,7 +462,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     [settings, speakAiText, updateSessionPhase]
   );
 
-  // Manual Retry handler (retries exact failed turn without duplicating history)
+  // Manual Retry handler
   const handleManualRetry = useCallback(() => {
     const pending = pendingRetryTurnRef.current;
     if (pending) {
@@ -433,7 +485,8 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     setIsUserPaused(false);
     isUserPausedRef.current = false;
     speechService.setAutoListen(true);
-    setStatusMessage('Höre zu (Du kannst sprechen)...');
+    speechService.setMicInputMuted(false);
+    setStatusMessage('Höre zu – du kannst sprechen');
     speechService.startListening(true, 'dismiss_error');
   }, [updateSessionPhase]);
 
@@ -443,20 +496,22 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       const commandPlaybackCallbacks = {
         onStart: () => {
           updateSessionPhase('speaking');
-          setIsListening(false);
+          setStatusMessage(`KI spricht (${selectedVoiceRef.current})`);
         },
         onEnd: () => {
           updateSessionPhase('ready');
+          speechService.setMicInputMuted(false);
           if (!isUserPausedRef.current) {
             speechService.setAutoListen(true);
-            setStatusMessage('Höre zu (Du kannst sprechen)...');
+            setStatusMessage('Höre zu – du kannst sprechen');
           }
         },
         onError: () => {
           updateSessionPhase('ready');
+          speechService.setMicInputMuted(false);
           if (!isUserPausedRef.current) {
             speechService.setAutoListen(true);
-            setStatusMessage('Höre zu (Du kannst sprechen)...');
+            setStatusMessage('Höre zu – du kannst sprechen');
           }
         },
       };
@@ -471,9 +526,10 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           aiVoice: selectedVoiceRef.current,
           speechRate: newSpeed,
           allowBargeIn: allowBargeInRef.current,
+          responsePauseSeconds,
         });
         setCommandFeedback(`Sprechtempo: ${newSpeed.toFixed(2)}x`);
-        updateSessionPhase('speaking');
+        updateSessionPhase('thinking');
         speechService.speakNatural('Okay. I will speak more slowly and clearly now.', {
           aiVoice: selectedVoiceRef.current,
           level: settings.level,
@@ -481,7 +537,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           rate: newSpeed,
           ...commandPlaybackCallbacks,
         });
-        setTimeout(() => setCommandFeedback(null), 3000);
+        setTimeout(() => setCommandFeedback(null), 2500);
       } else if (command === 'faster') {
         const newSpeed = Math.min(1.4, Number((currentSpeedRef.current + 0.15).toFixed(2)));
         setCurrentSpeed(newSpeed);
@@ -492,9 +548,10 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           aiVoice: selectedVoiceRef.current,
           speechRate: newSpeed,
           allowBargeIn: allowBargeInRef.current,
+          responsePauseSeconds,
         });
         setCommandFeedback(`Sprechtempo: ${newSpeed.toFixed(2)}x`);
-        updateSessionPhase('speaking');
+        updateSessionPhase('thinking');
         speechService.speakNatural('Okay, speeding up a little.', {
           aiVoice: selectedVoiceRef.current,
           level: settings.level,
@@ -502,17 +559,17 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           rate: newSpeed,
           ...commandPlaybackCallbacks,
         });
-        setTimeout(() => setCommandFeedback(null), 3000);
+        setTimeout(() => setCommandFeedback(null), 2500);
       } else if (command === 'repeat') {
         setCommandFeedback('Wiederhole Aussage');
         if (lastAiResponse.english) {
           speakAiText(lastAiResponse.english);
         }
-        setTimeout(() => setCommandFeedback(null), 3000);
+        setTimeout(() => setCommandFeedback(null), 2500);
       } else if (command === 'translate') {
         setCommandFeedback('Deutsche Übersetzung');
         if (lastAiResponse.german) {
-          updateSessionPhase('speaking');
+          updateSessionPhase('thinking');
           speechService.speakNatural(lastAiResponse.german, {
             aiVoice: selectedVoiceRef.current,
             lang: 'de-DE',
@@ -522,13 +579,13 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         } else {
           sendToGemini('Please translate your last statement into German.');
         }
-        setTimeout(() => setCommandFeedback(null), 3500);
+        setTimeout(() => setCommandFeedback(null), 2800);
       } else if (command === 'new_topic') {
-        setCommandFeedback('Themenwechsel...');
+        setCommandFeedback('Themenwechsel…');
         sendToGemini("Let's switch to a completely new, exciting topic!", 'random');
-        setTimeout(() => setCommandFeedback(null), 3000);
+        setTimeout(() => setCommandFeedback(null), 2500);
       } else if (command === 'finish') {
-        setCommandFeedback('Fahrt wird beendet...');
+        setCommandFeedback('Fahrt wird beendet…');
         handleWrapUpAndFinish();
       }
     },
@@ -536,6 +593,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       handleWrapUpAndFinish,
       lastAiResponse,
       onUpdateSettings,
+      responsePauseSeconds,
       sendToGemini,
       settings,
       speakAiText,
@@ -543,18 +601,18 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     ]
   );
 
-  // Barge-In handler: logs trigger cause and stops TTS & in-flight stream cleanly
+  // Barge-In handler
   const triggerBargeIn = useCallback(
     (details?: BargeInDetails, isManual = false) => {
       const wasActive =
         speechService.isSpeakingAudio() ||
+        speechService.isPreparingSpeechAudio() ||
         sessionPhaseRef.current === 'speaking' ||
         sessionPhaseRef.current === 'initializing' ||
         sessionPhaseRef.current === 'thinking';
 
       if (!wasActive) return;
 
-      // If not triggered manually and barge-in toggle is OFF, never interrupt speaking audio
       if (
         !isManual &&
         !allowBargeInRef.current &&
@@ -583,23 +641,23 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
 
       activeRequestAbortRef.current?.abort();
       speechService.cancelSpeech();
+      speechService.setMicInputMuted(false);
       updateSessionPhase('ready');
       setApiError(null);
       setApiErrorDiag(null);
-      setStatusMessage('Unterbrochen – Höre dir zu...');
+      setStatusMessage('Unterbrochen – höre dir zu');
       speechService.startListening(true, isManual ? 'manual_barge_in' : 'voice_barge_in');
     },
     [updateSessionPhase]
   );
 
-  // Commit buffered speech after brief pause (~1.1s) or manual button press
+  // Commit buffered speech after configurable response pause
   const commitBufferedSpeech = useCallback(() => {
     clearSilenceDebounce();
     const textToSend = speechBufferRef.current.trim();
     speechBufferRef.current = '';
     setBufferedUserSpeech('');
     setInterimTranscript('');
-    setSilenceCountdown(null);
 
     if (!textToSend) return;
 
@@ -615,6 +673,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   // Handle Interim Speech (accepted unconditionally once audio output has finished)
   const handleInterimSpeech = useCallback(
     (text: string) => {
+      if (isUserPausedRef.current) return;
       if (speechService.isSpeakingAudio() || sessionPhaseRef.current === 'speaking') {
         console.info('[SpeechRecognition] Zwischentext im UI verworfen (App spricht noch)', {
           recognizedText: text,
@@ -632,14 +691,16 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         updateSessionPhase('ready');
       }
       setInterimTranscript(text);
+      // User keeps talking -> reset response pause timer so they can finish their thought
       clearSilenceDebounce();
     },
     [apiError, clearSilenceDebounce, updateSessionPhase]
   );
 
-  // Handle Final Speech Chunk (accepted unconditionally once audio output has finished)
+  // Handle Final Speech Chunk (waits user-configured responsePauseSeconds before sending)
   const handleFinalSpeechChunk = useCallback(
     (chunk: string) => {
+      if (isUserPausedRef.current) return;
       if (speechService.isSpeakingAudio() || sessionPhaseRef.current === 'speaking') {
         console.info('[SpeechRecognition] Finaler Text im UI verworfen (App spricht noch)', {
           recognizedText: chunk,
@@ -662,7 +723,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       setApiError(null);
       setApiErrorDiag(null);
 
-      // Immediate voice commands execute right away with zero pause
+      // Immediate voice commands execute right away
       const detected = speechService.detectVoiceCommand(newFull);
       if (detected) {
         clearSilenceDebounce();
@@ -672,19 +733,19 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         return;
       }
 
-      // Snappy ~1.1s pause so conversation flows naturally without sluggish delays
+      // User-configurable short pause so they can still add something
       clearSilenceDebounce();
-      setSilenceCountdown(1);
-      setStatusMessage('Sende Antwort...');
+      setIsWaitingToSend(true);
+      setStatusMessage('Höre zu – sende gleich…');
 
       silenceTimerRef.current = setTimeout(() => {
         commitBufferedSpeech();
-      }, CONVERSATION_PAUSE_MS);
+      }, responsePauseMsRef.current);
     },
     [clearSilenceDebounce, commitBufferedSpeech, handleVoiceCommand, updateSessionPhase]
   );
 
-  // Keep SpeechRecognition callbacks continuously fresh (prevents stale React closures)
+  // Keep SpeechRecognition callbacks continuously fresh
   useEffect(() => {
     speechService.updateRecognitionCallbacks({
       onInterim: handleInterimSpeech,
@@ -695,9 +756,10 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         if (
           listening &&
           sessionPhaseRef.current === 'ready' &&
-          silenceTimerRef.current === null
+          silenceTimerRef.current === null &&
+          !isUserPausedRef.current
         ) {
-          setStatusMessage('Höre zu (Du kannst sprechen)...');
+          setStatusMessage('Höre zu – du kannst sprechen');
         }
       },
       onError: (err) => {
@@ -708,9 +770,8 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     });
   }, [handleInterimSpeech, handleFinalSpeechChunk, triggerBargeIn]);
 
-  // Decoupled Startup: Initialize audio + microphone immediately, run greeting asynchronously
+  // Decoupled Startup
   useEffect(() => {
-    // 1. Prime Audio Ready-State & start microphone immediately (never blocked by API init)
     speechService.ensureAudioReady();
     speechService.initRecognition({
       onInterim: handleInterimSpeech,
@@ -718,8 +779,13 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       onBargeIn: triggerBargeIn,
       onStateChange: (listening) => {
         setIsListening(listening);
-        if (listening && sessionPhaseRef.current === 'ready' && silenceTimerRef.current === null) {
-          setStatusMessage('Höre zu (Du kannst sprechen)...');
+        if (
+          listening &&
+          sessionPhaseRef.current === 'ready' &&
+          silenceTimerRef.current === null &&
+          !isUserPausedRef.current
+        ) {
+          setStatusMessage('Höre zu – du kannst sprechen');
         }
       },
       onError: (err) => {
@@ -730,7 +796,6 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     });
     speechService.startListening(false, 'initial_mount');
 
-    // 2. Kick off greeting in background without locking mic or UI
     const initTimer = setTimeout(() => {
       if (speechBufferRef.current.trim().length === 0 && messagesRef.current.length === 0) {
         sendToGemini(undefined, undefined, true, false);
@@ -744,14 +809,19 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Toggle Pause Mic or Manual Barge-In / Send immediately / Cancel hanging request
+  // Toggle Pause Mic / Manual Barge-In / Send immediately
   const handleTogglePause = () => {
-    if (isAiSpeaking || speechService.isSpeakingAudio() || isAiThinking) {
+    if (
+      isAiSpeaking ||
+      speechService.isSpeakingAudio() ||
+      speechService.isPreparingSpeechAudio() ||
+      isAiThinking
+    ) {
       triggerBargeIn(undefined, true);
       return;
     }
 
-    if (silenceCountdown !== null || speechBufferRef.current.trim().length > 0) {
+    if (isWaitingToSend || speechBufferRef.current.trim().length > 0) {
       commitBufferedSpeech();
       return;
     }
@@ -760,7 +830,8 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       setIsUserPaused(false);
       isUserPausedRef.current = false;
       speechService.setAutoListen(true);
-      setStatusMessage('Höre zu (Du kannst sprechen)...');
+      speechService.setMicInputMuted(false);
+      setStatusMessage('Höre zu – du kannst sprechen');
       speechService.startListening(true, 'resume_from_pause');
     } else {
       setIsUserPaused(true);
@@ -768,6 +839,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       clearSilenceDebounce();
       activeRequestAbortRef.current?.abort();
       speechService.setAutoListen(false);
+      speechService.setMicInputMuted(true);
       setStatusMessage('Mikrofon pausiert');
       speechService.cancelSpeech();
       speechService.abortListening();
@@ -775,212 +847,219 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-between p-4 select-none overflow-hidden relative">
-      {/* 1. TOP CAR DASHBOARD BAR (Extra high contrast) */}
-      <div className="z-20 flex items-center justify-between bg-slate-900/95 border border-slate-800 rounded-3xl p-3 sm:p-4 shadow-xl">
-        {/* Left: Level & Topic Badges */}
-        <div className="flex items-center gap-2">
-          <span className="px-3 py-1.5 rounded-xl bg-cyan-500 text-slate-950 font-black text-sm tracking-wide">
-            {settings.level}
-          </span>
-          <span className="hidden xs:inline-block px-2.5 py-1 rounded-xl bg-slate-800 text-slate-300 font-semibold text-xs border border-slate-700 capitalize">
-            {settings.topicMode === 'news'
-              ? '🌐 News'
-              : settings.topicMode === 'business'
-              ? '📈 Business'
-              : settings.topicMode === 'society'
-              ? '☕ Alltag'
-              : settings.topicMode === 'custom'
-              ? '✍️ Thema'
-              : '🎲 Zufall'}
-          </span>
-          <span className="px-2 py-1 rounded-xl bg-slate-800 text-cyan-400 font-mono text-xs border border-slate-700">
-            {currentSpeed.toFixed(1)}x
-          </span>
-          <select
-            aria-label="KI-Stimme wählen"
-            value={selectedVoice}
-            onChange={(e) => handleSelectVoice(e.target.value as AiVoiceName)}
-            className="px-2 py-1 rounded-xl bg-slate-800 text-slate-200 font-semibold text-xs border border-slate-700 focus:outline-none focus:border-cyan-400 cursor-pointer"
-            title="KI-Stimme für den nächsten Turn"
+    <div className="min-h-screen w-full max-w-full bg-slate-950 text-slate-200 flex flex-col justify-between p-3 sm:p-4 select-none overflow-x-hidden relative">
+      {/* 1. COMPACT, RESPONSIVE TOP COCKPIT BAR (fits 100% on narrow phone screens, calm night colors) */}
+      <div className="z-20 w-full max-w-2xl mx-auto bg-slate-900/90 border border-slate-800/90 rounded-2xl p-2.5 sm:p-3 shadow-lg space-y-2">
+        {/* Row 1: Level | Countdown Timer (always fully visible) | WakeLock & Exit */}
+        <div className="flex items-center justify-between gap-2 w-full min-w-0">
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 font-bold text-xs tracking-wide">
+              {settings.level}
+            </span>
+            <span className="hidden sm:inline-block px-2 py-1 rounded-lg bg-slate-950/70 text-slate-400 font-medium text-xs border border-slate-800">
+              {settings.topicMode === 'news'
+                ? 'News'
+                : settings.topicMode === 'business'
+                ? 'Business'
+                : settings.topicMode === 'society'
+                ? 'Alltag'
+                : settings.topicMode === 'custom'
+                ? 'Thema'
+                : 'Zufall'}
+            </span>
+          </div>
+
+          {/* Countdown Timer (centered, tabular-nums, never clipped) */}
+          <div
+            className={`flex items-center gap-1.5 px-3 py-1 rounded-xl font-mono font-bold text-lg sm:text-xl tracking-wider tabular-nums shrink-0 border transition-colors ${
+              secondsRemaining <= 120
+                ? 'bg-slate-950 text-amber-300/90 border-amber-500/40'
+                : 'bg-slate-950 text-slate-100 border-slate-700/80'
+            }`}
           >
-            {AI_VOICE_OPTIONS.map((v) => (
-              <option key={v.id} value={v.id}>
-                {v.label}
-              </option>
-            ))}
-          </select>
+            <Clock className="w-4 h-4 text-slate-400 shrink-0" />
+            <span>{formatTime(secondsRemaining)}</span>
+          </div>
+
+          {/* Right: Calm WakeLock indicator & Exit button */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <div
+              className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-950/70 text-slate-400 border border-slate-800 text-[11px] font-medium"
+              title="Display bleibt aktiv (Wake Lock)"
+            >
+              <span className="w-2 h-2 rounded-full bg-slate-400" />
+              <span className="hidden sm:inline">Aktiv</span>
+            </div>
+
+            <button
+              onClick={onExitWithoutSave}
+              className="w-8 h-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 border border-slate-800 text-xs cursor-pointer shrink-0"
+              title="Zurück zum Setup"
+              aria-label="Zurück zum Setup"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+
+        {/* Row 2: Compact Audio/Voice Controls (wraps cleanly on small phones) */}
+        <div className="flex items-center justify-between gap-1.5 flex-wrap pt-2 border-t border-slate-800/70">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="px-2 py-1 rounded-lg bg-slate-950/80 text-slate-300 font-mono text-[11px] border border-slate-800">
+              {currentSpeed.toFixed(1)}x
+            </span>
+
+            <select
+              aria-label="KI-Stimme wählen"
+              value={selectedVoice}
+              onChange={(e) => handleSelectVoice(e.target.value as AiVoiceName)}
+              className="px-2 py-1 rounded-lg bg-slate-950/80 text-slate-200 font-medium text-[11px] border border-slate-800 focus:outline-none focus:border-slate-600 cursor-pointer"
+              title="KI-Stimme für den nächsten Turn"
+            >
+              {AI_VOICE_OPTIONS.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.label}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={handleCyclePauseSeconds}
+              className="px-2 py-1 rounded-lg bg-slate-950/80 text-slate-300 hover:text-slate-100 hover:border-slate-700 font-medium text-[11px] border border-slate-800 cursor-pointer transition-colors"
+              title="Antwortpause nach dem Sprechen umschalten"
+            >
+              Pause: {responsePauseSeconds.toFixed(1)}s
+            </button>
+          </div>
+
           <button
             type="button"
             role="switch"
             aria-checked={allowBargeIn}
             onClick={handleToggleAllowBargeIn}
-            className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border transition cursor-pointer ${
+            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
               allowBargeIn
-                ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
-                : 'bg-slate-800 text-slate-300 border-slate-700 hover:border-slate-600'
+                ? 'bg-slate-800 text-slate-100 border-slate-600'
+                : 'bg-slate-950/80 text-slate-400 border-slate-800 hover:border-slate-700'
             }`}
             title="Unterbrechen erlauben (Standard: AUS zum Echo-Schutz)"
           >
             Unterbrechen: {allowBargeIn ? 'AN' : 'AUS'}
           </button>
         </div>
-
-        {/* Center: Drive Countdown Timer */}
-        <div className="flex items-center gap-2">
-          <div
-            className={`flex items-center gap-2 px-4 py-1.5 rounded-2xl font-mono font-black text-xl sm:text-2xl tracking-wider transition ${
-              secondsRemaining <= 120
-                ? 'bg-rose-500/20 text-rose-400 border border-rose-500/50 animate-pulse'
-                : 'bg-slate-950 text-cyan-300 border border-cyan-500/30 shadow-inner'
-            }`}
-          >
-            <Clock className="w-5 h-5 text-cyan-400" />
-            <span>{formatTime(secondsRemaining)}</span>
-          </div>
-        </div>
-
-        {/* Right: WakeLock & Exit */}
-        <div className="flex items-center gap-2">
-          <div
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-xs font-bold"
-            title="Screen Wake Lock ist aktiv"
-          >
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-            <span className="hidden sm:inline">Display Aktiv</span>
-          </div>
-
-          <button
-            onClick={onExitWithoutSave}
-            className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 text-xs cursor-pointer"
-            title="Zurück zum Setup"
-          >
-            ✕
-          </button>
-        </div>
       </div>
 
-      {/* Voice Command Toast notification */}
+      {/* Subtle Toast Notification (no bouncing) */}
       {commandFeedback && (
-        <div className="z-30 absolute top-20 left-1/2 -translate-x-1/2 px-6 py-2.5 rounded-full bg-cyan-500 text-slate-950 font-extrabold text-sm shadow-2xl flex items-center gap-2 animate-bounce">
-          <Sparkles className="w-4 h-4 fill-current" />
+        <div className="z-30 absolute top-28 left-1/2 -translate-x-1/2 px-4 py-1.5 rounded-full bg-slate-800 text-slate-100 border border-slate-600 font-semibold text-xs shadow-xl flex items-center gap-2">
           <span>{commandFeedback}</span>
         </div>
       )}
 
-      {/* 2. CENTER STAGE: AUDIO LOOP & SUBTITLES / ERROR DISPLAY */}
-      <div className="z-10 flex-1 flex flex-col items-center justify-center py-4 px-2 max-w-2xl mx-auto w-full text-center">
-        {/* Pulsating Visual Indicator */}
-        <div className="relative mb-6 flex items-center justify-center">
-          {isListening && !isUserPaused && !apiError && (
-            <>
-              <div className="absolute w-44 h-44 rounded-full bg-cyan-500/20 animate-ping opacity-75" />
-              <div className="absolute w-56 h-56 rounded-full bg-cyan-400/10 animate-pulse" />
-            </>
-          )}
+      {/* 2. CENTER STAGE: CALM NIGHT-DRIVING ORB & SUBTITLES */}
+      <div className="z-10 flex-1 flex flex-col items-center justify-center py-4 px-1 max-w-2xl mx-auto w-full text-center">
+        {/* Calm, low-glare central status orb (unified dark slate palette across all states) */}
+        <div className="relative mb-5 flex items-center justify-center">
+          <div
+            className={`absolute w-36 h-36 rounded-full border transition-opacity duration-700 pointer-events-none ${
+              isListening && !isUserPaused && !apiError
+                ? 'border-slate-700/70 bg-slate-800/20 opacity-100'
+                : isAiSpeaking && !apiError
+                ? 'border-slate-600/60 bg-slate-800/25 opacity-100'
+                : 'border-slate-800/40 bg-transparent opacity-40'
+            }`}
+          />
 
-          {isAiSpeaking && !apiError && (
-            <>
-              <div className="absolute w-44 h-44 rounded-full bg-purple-500/20 animate-ping opacity-60" />
-              <div className="absolute w-56 h-56 rounded-full bg-indigo-500/10 animate-pulse" />
-            </>
-          )}
-
-          {/* Central status orb / Touch to Barge-In, Retry, or Send */}
           <button
             onClick={() => {
               if (apiError) {
                 handleManualRetry();
-              } else if (isAiSpeaking || speechService.isSpeakingAudio() || isAiThinking) {
+              } else if (
+                isAiSpeaking ||
+                speechService.isSpeakingAudio() ||
+                speechService.isPreparingSpeechAudio() ||
+                isAiThinking
+              ) {
                 triggerBargeIn(undefined, true);
-              } else if (silenceCountdown !== null || speechBufferRef.current.trim().length > 0) {
+              } else if (isWaitingToSend || speechBufferRef.current.trim().length > 0) {
                 commitBufferedSpeech();
               } else {
                 handleTogglePause();
               }
             }}
-            className={`w-32 h-32 rounded-full flex flex-col items-center justify-center shadow-2xl transition duration-500 border-4 cursor-pointer active:scale-95 ${
+            className={`relative w-28 h-28 sm:w-32 sm:h-32 rounded-full flex flex-col items-center justify-center shadow-xl transition-colors duration-500 border-2 cursor-pointer active:scale-95 ${
               apiError
-                ? 'bg-rose-950/80 border-rose-500 text-rose-300 shadow-rose-500/40'
-                : isAiSpeaking
-                ? 'bg-gradient-to-tr from-purple-600 to-indigo-600 border-purple-300 text-white shadow-purple-500/40 scale-105'
-                : silenceCountdown !== null
-                ? 'bg-gradient-to-tr from-cyan-400 to-blue-600 border-cyan-200 text-slate-950 shadow-cyan-400/50 scale-105 animate-pulse'
+                ? 'bg-slate-900 border-rose-500/40 text-rose-300'
                 : isUserPaused
-                ? 'bg-slate-900 border-amber-500/50 text-amber-400 shadow-amber-500/20'
+                ? 'bg-slate-950 border-slate-800 text-slate-500'
+                : isAiSpeaking
+                ? 'bg-slate-900 border-slate-500 text-slate-100'
                 : isAiThinking
-                ? 'bg-slate-900 border-amber-400 text-amber-400 animate-pulse shadow-amber-500/30'
-                : isListening
-                ? 'bg-gradient-to-tr from-cyan-500 to-blue-600 border-cyan-200 text-slate-950 shadow-cyan-500/50 scale-110'
-                : 'bg-slate-900 border-slate-700 text-slate-400'
+                ? 'bg-slate-900 border-slate-700 text-slate-300'
+                : 'bg-slate-900 border-slate-600 text-slate-100'
             }`}
           >
             {apiError ? (
               <>
-                <RefreshCw className="w-10 h-10" />
-                <span className="text-[10px] font-black uppercase tracking-wider mt-1">Retry</span>
+                <RefreshCw className="w-8 h-8" />
+                <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5">
+                  Erneut
+                </span>
               </>
             ) : isAiSpeaking ? (
               <>
-                <Volume2 className="w-10 h-10 animate-pulse" />
-                <span className="text-[10px] font-black uppercase tracking-wider mt-1">
-                  Unterbrechen
+                <Volume2 className="w-8 h-8 text-slate-200" />
+                <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-slate-300">
+                  Spricht
                 </span>
               </>
-            ) : silenceCountdown !== null ? (
+            ) : isWaitingToSend ? (
               <>
-                <Sparkles className="w-10 h-10 animate-bounce" />
-                <span className="text-[10px] font-black uppercase tracking-wider mt-1">
-                  Sende in {silenceCountdown}s
+                <Sparkles className="w-8 h-8 text-slate-200" />
+                <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-slate-300">
+                  Senden
                 </span>
               </>
             ) : isUserPaused ? (
               <>
-                <MicOff className="w-10 h-10" />
-                <span className="text-[10px] font-black uppercase tracking-wider mt-1">
+                <MicOff className="w-8 h-8" />
+                <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5">
                   Pausiert
                 </span>
               </>
             ) : isAiThinking ? (
               <>
-                <Sparkles className="w-10 h-10 animate-spin" />
-                <span className="text-[10px] font-black uppercase tracking-wider mt-1">
-                  Überlegt...
+                <Sparkles className="w-8 h-8 text-slate-400" />
+                <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-slate-400">
+                  Antwortet…
                 </span>
               </>
             ) : isListening ? (
               <>
-                <Mic className="w-10 h-10 animate-bounce" />
-                <span className="text-[10px] font-black uppercase tracking-wider mt-1">
+                <Mic className="w-8 h-8 text-slate-100" />
+                <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-slate-300">
                   Höre zu
                 </span>
               </>
             ) : (
               <>
-                <Radio className="w-10 h-10" />
-                <span className="text-[10px] font-black uppercase tracking-wider mt-1">Bereit</span>
+                <Radio className="w-8 h-8 text-slate-400" />
+                <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-slate-400">
+                  Bereit
+                </span>
               </>
             )}
           </button>
         </div>
 
-        {/* Concise Status Text + Live Interim Transcript */}
+        {/* Concise Calm Status Label + Live Interim Transcript */}
         <div className="mb-3 flex flex-col items-center gap-1.5 w-full">
           <span
-            className={`inline-block text-xs uppercase font-extrabold tracking-widest px-3 py-1 rounded-full ${
+            className={`inline-block text-xs uppercase font-bold tracking-wider px-3 py-1 rounded-full border transition-colors duration-300 ${
               apiError
-                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/50'
-                : isAiSpeaking
-                ? 'bg-purple-500/20 text-purple-300 border border-purple-500/40'
-                : silenceCountdown !== null
-                ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                : isUserPaused
-                ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40'
-                : isAiThinking
-                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                : isListening
-                ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                : 'bg-slate-800 text-slate-400'
+                ? 'bg-slate-900 text-rose-300 border-rose-500/40'
+                : 'bg-slate-900 text-slate-300 border-slate-800'
             }`}
           >
             {statusMessage}
@@ -988,59 +1067,52 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
 
           {/* Live Zwischentext directly under "Höre zu" */}
           {!isAiSpeaking && !isAiThinking && !apiError && !isUserPaused && (
-            <div className="min-h-[24px] px-3 py-1 rounded-xl bg-slate-900/75 border border-slate-800/80 max-w-full flex items-center justify-center gap-2 text-xs sm:text-sm">
+            <div className="min-h-[26px] px-3 py-1 rounded-xl bg-slate-900/70 border border-slate-800/80 max-w-full flex items-center justify-center gap-2 text-xs sm:text-sm">
               <span
                 className={`w-2 h-2 rounded-full shrink-0 ${
                   interimTranscript || bufferedUserSpeech
-                    ? 'bg-cyan-400 animate-ping'
+                    ? 'bg-slate-200'
                     : isListening
-                    ? 'bg-emerald-400 animate-pulse'
-                    : 'bg-amber-400 animate-pulse'
+                    ? 'bg-slate-400'
+                    : 'bg-slate-600'
                 }`}
               />
               {interimTranscript || bufferedUserSpeech ? (
-                <span className="text-cyan-200 font-medium italic break-words">
+                <span className="text-slate-200 font-medium italic break-words">
                   „{[bufferedUserSpeech, interimTranscript].filter(Boolean).join(' ')}“
                 </span>
               ) : (
                 <span className="text-slate-400">
-                  {isListening
-                    ? 'Mikrofon aktiv – spreche jetzt…'
-                    : 'Mikrofon wird gestartet…'}
+                  {isListening ? 'Mikrofon aktiv – spreche jetzt…' : 'Mikrofon wird gestartet…'}
                 </span>
               )}
             </div>
           )}
         </div>
 
-        {/* Brief Send Confirmation Bar (~1.1s pause for fluid conversation) */}
-        {silenceCountdown !== null && !isAiSpeaking && !apiError && (
-          <div className="w-full mb-3 bg-cyan-950/90 border border-cyan-400/70 rounded-2xl px-3.5 py-2.5 flex items-center justify-between shadow-lg">
-            <div className="flex items-center gap-2 text-left">
-              <Sparkles className="w-4 h-4 text-cyan-400 shrink-0" />
-              <div className="text-xs font-bold text-cyan-200">
-                Antwort erkannt – sende gleich...
-              </div>
+        {/* Calm Send Confirmation Bar (during user-configured response pause) */}
+        {isWaitingToSend && !isAiSpeaking && !apiError && (
+          <div className="w-full mb-3 bg-slate-900 border border-slate-700 rounded-2xl px-3.5 py-2 flex items-center justify-between shadow-md">
+            <div className="text-xs font-medium text-slate-300 text-left">
+              Pause ({responsePauseSeconds.toFixed(1)} s) – du kannst noch etwas ergänzen…
             </div>
             <button
               onClick={commitBufferedSpeech}
-              className="py-1.5 px-3 rounded-xl bg-cyan-400 text-slate-950 font-black text-xs hover:bg-cyan-300 active:scale-95 transition shrink-0 ml-2 shadow cursor-pointer"
+              className="py-1.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600 font-bold text-xs active:scale-95 transition shrink-0 ml-2 cursor-pointer"
             >
               Jetzt senden
             </button>
           </div>
         )}
 
-        {/* CLEAN ERROR CARD (No persistent retry banner / no hang) */}
+        {/* CALM ERROR CARD */}
         {apiError ? (
-          <div className="w-full bg-rose-950/80 border-2 border-rose-500 rounded-3xl p-5 sm:p-6 shadow-2xl backdrop-blur-md text-left space-y-3">
+          <div className="w-full bg-slate-900 border border-rose-500/40 rounded-3xl p-5 sm:p-6 shadow-xl text-left space-y-3">
             <div className="flex items-center gap-2.5 text-rose-300">
-              <AlertTriangle className="w-6 h-6 shrink-0" />
-              <h3 className="font-extrabold text-base sm:text-lg text-white">
-                {apiError}
-              </h3>
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <h3 className="font-bold text-base sm:text-lg text-slate-100">{apiError}</h3>
             </div>
-            <p className="text-xs sm:text-sm text-rose-200/90">
+            <p className="text-xs sm:text-sm text-slate-400">
               {apiErrorDiag?.sourceLine?.includes('Eigener Server')
                 ? 'Der Fehler kam vom eigenen Server / Hosting (die Backend-Route hat diesen Status zurückgegeben, bevor Google erreicht wurde).'
                 : apiErrorDiag?.sourceLine?.includes('Google Gemini API')
@@ -1053,187 +1125,179 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
               apiErrorDiag?.modelsLine ||
               apiErrorDiag?.bodyLine ||
               apiErrorDiag?.endpointLine) && (
-              <div className="px-2.5 py-2 rounded-lg bg-rose-950/90 border border-rose-500/40 font-mono text-[11px] leading-snug text-rose-200 break-words space-y-1">
+              <div className="px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] leading-snug text-slate-300 break-words space-y-1">
                 {apiErrorDiag.sourceLine && (
-                  <div className="font-bold text-rose-100">{apiErrorDiag.sourceLine}</div>
+                  <div className="font-semibold text-slate-200">{apiErrorDiag.sourceLine}</div>
                 )}
                 {apiErrorDiag.urlLine && (
-                  <div className="text-rose-200 break-all">{apiErrorDiag.urlLine}</div>
+                  <div className="text-slate-300 break-all">{apiErrorDiag.urlLine}</div>
                 )}
                 {apiErrorDiag.statusLine && <div>{apiErrorDiag.statusLine}</div>}
                 {apiErrorDiag.modelsLine && (
-                  <div className="text-rose-300/90">{apiErrorDiag.modelsLine}</div>
+                  <div className="text-slate-400">{apiErrorDiag.modelsLine}</div>
                 )}
                 {apiErrorDiag.bodyLine && (
-                  <div className="text-amber-200/95 break-words">{apiErrorDiag.bodyLine}</div>
+                  <div className="text-amber-200/80 break-words">{apiErrorDiag.bodyLine}</div>
                 )}
                 {apiErrorDiag.endpointLine && (
-                  <div className="text-rose-300/75">{apiErrorDiag.endpointLine}</div>
+                  <div className="text-slate-500">{apiErrorDiag.endpointLine}</div>
                 )}
               </div>
             )}
             <div className="flex flex-col sm:flex-row gap-2 pt-1">
               <button
                 onClick={handleManualRetry}
-                className="flex-1 py-3 px-4 rounded-xl bg-rose-500 hover:bg-rose-400 text-slate-950 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+                className="flex-1 py-3 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition cursor-pointer"
               >
                 <RefreshCw className="w-4 h-4" />
                 <span>Erneut versuchen</span>
               </button>
               <button
                 onClick={handleDismissErrorAndListen}
-                className="py-3 px-4 rounded-xl bg-slate-900 border border-slate-700 hover:bg-slate-800 text-slate-200 font-bold text-xs sm:text-sm transition cursor-pointer"
+                className="py-3 px-4 rounded-xl bg-slate-950 border border-slate-800 hover:bg-slate-800 text-slate-300 font-bold text-xs sm:text-sm transition cursor-pointer"
               >
                 Weiter sprechen
               </button>
             </div>
           </div>
         ) : (
-          /* Normal Live Streaming Subtitle Card */
-          <div className="w-full bg-slate-900/90 border border-slate-800/80 rounded-3xl p-5 sm:p-6 shadow-2xl backdrop-blur-md">
-            {/* Spoken English Utterance (updates live while streaming) */}
-            <div className="text-xl sm:text-2xl font-extrabold text-white leading-relaxed tracking-tight">
+          /* Calm Dark Subtitle Card */
+          <div className="w-full bg-slate-900/85 border border-slate-800/90 rounded-3xl p-4 sm:p-6 shadow-xl">
+            <div className="text-lg sm:text-2xl font-bold text-slate-100 leading-relaxed tracking-tight">
               {lastAiResponse.english}
             </div>
 
-            {/* Strict correction tip (if applicable) */}
             {lastAiResponse.correctionFeedback && (
-              <div className="mt-3 pt-2.5 border-t border-slate-800 text-xs sm:text-sm font-medium text-amber-300">
+              <div className="mt-3 pt-2.5 border-t border-slate-800 text-xs sm:text-sm font-medium text-amber-200/80">
                 💡 {lastAiResponse.correctionFeedback}
               </div>
             )}
 
-            {/* German Translation (if enabled) */}
             {lastAiResponse.german && settings.translationMode !== 'english_only' && (
-              <div className="mt-3 pt-3 border-t border-slate-800 text-sm sm:text-base font-medium text-cyan-300/90 flex items-start justify-center gap-2">
-                <Languages className="w-4 h-4 shrink-0 text-cyan-400 mt-0.5" />
+              <div className="mt-3 pt-3 border-t border-slate-800 text-sm sm:text-base font-normal text-slate-400 flex items-start justify-center gap-2">
+                <Languages className="w-4 h-4 shrink-0 text-slate-500 mt-0.5" />
                 <span>{lastAiResponse.german}</span>
               </div>
             )}
 
-            {/* Live User Speech Bubble / Buffered Speech */}
             {(bufferedUserSpeech || interimTranscript || lastUserSpeech) && (
-              <div className="mt-4 pt-3 border-t border-slate-800/60 text-xs sm:text-sm text-slate-300 flex items-center justify-center gap-2">
-                <span className="text-cyan-400 font-bold">Du:</span>
-                <span className="italic text-slate-200 font-medium">
-                  "{bufferedUserSpeech || interimTranscript || lastUserSpeech}"
+              <div className="mt-3.5 pt-3 border-t border-slate-800/60 text-xs sm:text-sm text-slate-400 flex items-center justify-center gap-2">
+                <span className="text-slate-300 font-semibold">Du:</span>
+                <span className="italic text-slate-300 font-normal">
+                  „{bufferedUserSpeech || interimTranscript || lastUserSpeech}“
                 </span>
               </div>
             )}
           </div>
         )}
 
-        {/* Spoken Command Reminders Pill */}
-        <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5 text-[11px] text-slate-400">
-          <span className="text-slate-400">Sprachbefehle:</span>
-          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-cyan-300">
-            "Langsamer"
+        {/* Spoken Command Reminders */}
+        <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5 text-[11px] text-slate-500">
+          <span>Sprachbefehle:</span>
+          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-300">
+            „Langsamer“
           </span>
-          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-cyan-300">
-            "Schneller"
+          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-300">
+            „Schneller“
           </span>
-          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-cyan-300">
-            "Wiederholen"
+          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-300">
+            „Wiederholen“
           </span>
-          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-cyan-300">
-            "Übersetzen"
+          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-300">
+            „Übersetzen“
           </span>
-          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-cyan-300">
-            "Neues Thema"
+          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-300">
+            „Neues Thema“
           </span>
         </div>
       </div>
 
-      {/* 3. BOTTOM CAR COCKPIT CONTROLS (Extra-Large thumb-friendly buttons 64px - 84px) */}
-      <div className="z-20 max-w-2xl mx-auto w-full space-y-3 pb-2">
-        {/* Giant Contextual Cockpit Button */}
+      {/* 3. BOTTOM CAR COCKPIT CONTROLS (Low-glare dark night palette, no harsh color flashing) */}
+      <div className="z-20 max-w-2xl mx-auto w-full space-y-2.5 pb-2">
+        {/* Primary Contextual Cockpit Button (consistent calm dark surface across all states) */}
         <button
           onClick={handleTogglePause}
-          className={`w-full h-20 rounded-3xl font-black text-lg sm:text-xl flex items-center justify-center gap-3 shadow-2xl transition active:scale-[0.98] cursor-pointer ${
-            isAiSpeaking
-              ? 'bg-gradient-to-r from-purple-500 to-indigo-600 text-white shadow-purple-500/40 animate-pulse'
-              : isAiThinking
-              ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 shadow-amber-500/30'
-              : silenceCountdown !== null
-              ? 'bg-gradient-to-r from-cyan-400 to-blue-500 text-slate-950 shadow-cyan-400/40 animate-bounce'
-              : isUserPaused
-              ? 'bg-gradient-to-r from-emerald-500 to-teal-600 text-slate-950 shadow-emerald-500/30'
-              : 'bg-gradient-to-r from-amber-500 to-orange-600 text-slate-950 shadow-amber-500/30'
+          className={`w-full h-16 sm:h-18 rounded-2xl font-bold text-base sm:text-lg flex items-center justify-center gap-3 shadow-lg border transition-colors duration-300 active:scale-[0.98] cursor-pointer ${
+            isUserPaused
+              ? 'bg-slate-900 border-slate-600 text-slate-100 hover:bg-slate-800'
+              : 'bg-slate-800/95 border-slate-700 text-slate-100 hover:bg-slate-800'
           }`}
         >
           {isAiSpeaking ? (
             <>
-              <Mic className="w-8 h-8" />
-              <span>KI UNTERBRECHEN (Barge-in)</span>
+              <Mic className="w-6 h-6 text-slate-200" />
+              <span>KI unterbrechen</span>
             </>
           ) : isAiThinking ? (
             <>
-              <Mic className="w-8 h-8" />
-              <span>ABBRECHEN & SPRECHEN</span>
+              <Mic className="w-6 h-6 text-slate-300" />
+              <span>Abbrechen & sprechen</span>
             </>
-          ) : silenceCountdown !== null ? (
+          ) : isWaitingToSend ? (
             <>
-              <Sparkles className="w-8 h-8" />
-              <span>SOFORT SENDEN ({silenceCountdown}s)</span>
+              <Sparkles className="w-6 h-6 text-slate-200" />
+              <span>Sofort senden</span>
             </>
           ) : isUserPaused ? (
             <>
-              <Mic className="w-8 h-8" />
-              <span>Mikrofon FORTSETZEN</span>
+              <Mic className="w-6 h-6 text-slate-200" />
+              <span>Mikrofon fortsetzen</span>
             </>
           ) : (
             <>
-              <MicOff className="w-8 h-8" />
-              <span>Mikrofon PAUSIEREN</span>
+              <MicOff className="w-6 h-6 text-slate-300" />
+              <span>Mikrofon pausieren</span>
             </>
           )}
         </button>
 
-        {/* 4-Grid of Glanceable 1-Click Quick Controls (Height 68px each) */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+        {/* 4-Grid of Glanceable 1-Click Quick Controls */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           <button
             onClick={() => handleVoiceCommand('slower')}
-            className="h-18 rounded-2xl bg-slate-900 border border-slate-800 hover:border-cyan-500/50 hover:bg-slate-850 p-2 text-center flex flex-col items-center justify-center gap-1 active:scale-95 transition cursor-pointer shadow-lg"
+            className="h-16 rounded-2xl bg-slate-900 border border-slate-800 hover:border-slate-700 hover:bg-slate-800/80 p-2 text-center flex flex-col items-center justify-center gap-0.5 active:scale-95 transition cursor-pointer"
           >
-            <Gauge className="w-5 h-5 text-cyan-400" />
-            <span className="text-xs font-bold text-white leading-tight">Langsamer</span>
-            <span className="text-[10px] text-slate-400">-0.15x Tempo</span>
+            <Gauge className="w-4 h-4 text-slate-300" />
+            <span className="text-xs font-semibold text-slate-200 leading-tight">Langsamer</span>
+            <span className="text-[10px] text-slate-500">-0.15x Tempo</span>
           </button>
 
           <button
             onClick={() => handleVoiceCommand('repeat')}
-            className="h-18 rounded-2xl bg-slate-900 border border-slate-800 hover:border-cyan-500/50 hover:bg-slate-850 p-2 text-center flex flex-col items-center justify-center gap-1 active:scale-95 transition cursor-pointer shadow-lg"
+            className="h-16 rounded-2xl bg-slate-900 border border-slate-800 hover:border-slate-700 hover:bg-slate-800/80 p-2 text-center flex flex-col items-center justify-center gap-0.5 active:scale-95 transition cursor-pointer"
           >
-            <RotateCcw className="w-5 h-5 text-cyan-400" />
-            <span className="text-xs font-bold text-white leading-tight">Wiederholen</span>
-            <span className="text-[10px] text-slate-400">Noch mal sagen</span>
+            <RotateCcw className="w-4 h-4 text-slate-300" />
+            <span className="text-xs font-semibold text-slate-200 leading-tight">Wiederholen</span>
+            <span className="text-[10px] text-slate-500">Noch mal sagen</span>
           </button>
 
           <button
             onClick={() => handleVoiceCommand('translate')}
-            className="h-18 rounded-2xl bg-slate-900 border border-slate-800 hover:border-cyan-500/50 hover:bg-slate-850 p-2 text-center flex flex-col items-center justify-center gap-1 active:scale-95 transition cursor-pointer shadow-lg"
+            className="h-16 rounded-2xl bg-slate-900 border border-slate-800 hover:border-slate-700 hover:bg-slate-800/80 p-2 text-center flex flex-col items-center justify-center gap-0.5 active:scale-95 transition cursor-pointer"
           >
-            <Languages className="w-5 h-5 text-cyan-400" />
-            <span className="text-xs font-bold text-white leading-tight">Übersetzen</span>
-            <span className="text-[10px] text-slate-400">Auf Deutsch</span>
+            <Languages className="w-4 h-4 text-slate-300" />
+            <span className="text-xs font-semibold text-slate-200 leading-tight">Übersetzen</span>
+            <span className="text-[10px] text-slate-500">Auf Deutsch</span>
           </button>
 
           <button
             onClick={() => handleVoiceCommand('new_topic')}
-            className="h-18 rounded-2xl bg-slate-900 border border-slate-800 hover:border-cyan-500/50 hover:bg-slate-850 p-2 text-center flex flex-col items-center justify-center gap-1 active:scale-95 transition cursor-pointer shadow-lg"
+            className="h-16 rounded-2xl bg-slate-900 border border-slate-800 hover:border-slate-700 hover:bg-slate-800/80 p-2 text-center flex flex-col items-center justify-center gap-0.5 active:scale-95 transition cursor-pointer"
           >
-            <Shuffle className="w-5 h-5 text-cyan-400" />
-            <span className="text-xs font-bold text-white leading-tight">Thema wechseln</span>
-            <span className="text-[10px] text-slate-400">Neuer Impuls</span>
+            <Shuffle className="w-4 h-4 text-slate-300" />
+            <span className="text-xs font-semibold text-slate-200 leading-tight">
+              Thema wechseln
+            </span>
+            <span className="text-[10px] text-slate-500">Neuer Impuls</span>
           </button>
         </div>
 
-        {/* 1-Click Finish & Evaluate Button (Height 64px) */}
+        {/* 1-Click Finish & Evaluate Button */}
         <button
           onClick={handleWrapUpAndFinish}
-          className="w-full h-16 rounded-2xl bg-slate-900/90 hover:bg-rose-950/40 border border-slate-800 hover:border-rose-500/40 text-rose-300 font-extrabold text-base flex items-center justify-center gap-2.5 transition active:scale-[0.99] cursor-pointer"
+          className="w-full h-14 rounded-2xl bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-slate-300 font-bold text-sm sm:text-base flex items-center justify-center gap-2 transition active:scale-[0.99] cursor-pointer"
         >
-          <Flag className="w-5 h-5 text-rose-400" />
+          <Flag className="w-4 h-4 text-slate-400" />
           <span>Fahrt beenden & Auswertung erstellen</span>
         </button>
       </div>

@@ -21,6 +21,7 @@ export interface UserSettings {
   voiceURI: string | null;
   speechRate: number; // 0.6 - 1.4
   allowBargeIn: boolean; // Standard: false (Echo-Schutz)
+  responsePauseSeconds: number; // Pause nach dem Sprechen (0.5 - 4.0s, Standard: 1.0s)
 }
 
 export interface ConversationMessage {

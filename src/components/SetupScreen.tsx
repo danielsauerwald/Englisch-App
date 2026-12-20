@@ -522,6 +522,58 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
           </div>
         </div>
 
+        {/* Antwortpause nach dem Sprechen (konfigurierbar) */}
+        <div className="pt-3 border-t border-slate-800/80 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <label className="block text-xs font-bold text-white">
+                Antwortpause nach dem Sprechen
+              </label>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Kurze Wartezeit, bevor die KI antwortet – so kannst du noch etwas nachwerfen.
+              </p>
+            </div>
+            <span className="text-xs font-mono font-bold text-cyan-400 bg-cyan-950/70 border border-cyan-800/60 px-2.5 py-1 rounded-xl shrink-0">
+              {(current.responsePauseSeconds ?? 1.0).toFixed(1)} s
+            </span>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {[0.5, 1.0, 1.5, 2.0, 3.0].map((sec) => {
+              const active = Math.abs((current.responsePauseSeconds ?? 1.0) - sec) < 0.05;
+              return (
+                <button
+                  key={sec}
+                  type="button"
+                  onClick={() => updateSetting('responsePauseSeconds', sec)}
+                  className={`flex-1 min-w-[54px] py-1.5 px-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                    active
+                      ? 'bg-cyan-500 text-slate-950'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700/60'
+                  }`}
+                >
+                  {sec.toFixed(1)}s
+                </button>
+              );
+            })}
+          </div>
+
+          <input
+            type="range"
+            min="0.5"
+            max="4.0"
+            step="0.5"
+            value={current.responsePauseSeconds ?? 1.0}
+            onChange={(e) => updateSetting('responsePauseSeconds', parseFloat(e.target.value))}
+            className="w-full h-2 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-cyan-400"
+          />
+          <div className="flex justify-between text-[10px] text-slate-400">
+            <span>0.5s (Sehr direkt)</span>
+            <span>1.0s (Empfohlen)</span>
+            <span>4.0s (Lange Denkpause)</span>
+          </div>
+        </div>
+
         {/* Toggle: Unterbrechen erlauben (Standard: AUS für Echo-Schutz) */}
         <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-4">
           <div className="space-y-0.5">
@@ -539,7 +591,7 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
             </div>
             <p className="text-[11px] text-slate-400 leading-relaxed">
               {current.allowBargeIn
-                ? 'Du kannst der KI ab 1,5 s nach Start ins Wort fallen (mind. 0,7 s deutlich lauter sprechen, mit Echo-Filter).'
+                ? 'Du kannst der KI ab 1,5 s nach Start ins Wort fallen (mind. 0,7 s sprechen, mit Echo-Filter).'
                 : 'Empfohlen für Lautsprecher & Bluetooth: Die KI spricht immer zu Ende und hört 0,3 s danach automatisch zu.'}
             </p>
           </div>

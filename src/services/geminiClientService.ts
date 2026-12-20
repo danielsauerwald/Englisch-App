@@ -264,7 +264,11 @@ class EnglishStreamSentenceExtractor {
   private emittedUpTo = 0;
   private reachedMetaSection = false;
 
-  public push(chunk: string): { partialEnglish: string; completeSentences: string[] } {
+  public push(chunk: string): {
+    partialEnglish: string;
+    completeSentences: string[];
+    englishFinished: boolean;
+  } {
     this.rawBuffer += chunk;
 
     const deIdx = this.rawBuffer.indexOf('[DE]');
@@ -312,6 +316,7 @@ class EnglishStreamSentenceExtractor {
     return {
       partialEnglish: englishSlice.trim(),
       completeSentences,
+      englishFinished: this.reachedMetaSection,
     };
   }
 
@@ -448,6 +453,7 @@ export const geminiClientService = {
     onStatusUpdate?: (status: string) => void;
     onPartialText?: (englishSoFar: string) => void;
     onSentenceReady?: (sentence: string) => void;
+    onEnglishComplete?: (fullEnglishText: string) => void;
   }): Promise<ChatResponse> {
     const {
       messages,
@@ -463,6 +469,7 @@ export const geminiClientService = {
       onStatusUpdate,
       onPartialText,
       onSentenceReady,
+      onEnglishComplete,
     } = params;
 
     // Total turn timeout + separate connect timeout until response headers arrive
@@ -518,6 +525,7 @@ export const geminiClientService = {
       const extractor = new EnglishStreamSentenceExtractor();
 
       let sseBuffer = '';
+      let hasNotifiedEnglishComplete = false;
       const streamState: {
         finalPayload: ChatResponse | null;
         streamError: GeminiClientError | null;
@@ -551,15 +559,25 @@ export const geminiClientService = {
         if (eventName === 'status' && parsed?.message) {
           onStatusUpdate?.(parsed.message);
         } else if (eventName === 'delta' && typeof parsed?.text === 'string') {
-          const { partialEnglish, completeSentences } = extractor.push(parsed.text);
+          const { partialEnglish, completeSentences, englishFinished } = extractor.push(
+            parsed.text
+          );
           if (partialEnglish) {
             onPartialText?.(partialEnglish);
           }
           for (const sentence of completeSentences) {
             onSentenceReady?.(sentence);
           }
+          if (englishFinished && !hasNotifiedEnglishComplete && partialEnglish) {
+            hasNotifiedEnglishComplete = true;
+            onEnglishComplete?.(partialEnglish);
+          }
         } else if (eventName === 'done') {
           streamState.finalPayload = parsed as ChatResponse;
+          if (!hasNotifiedEnglishComplete && parsed?.englishText?.trim()) {
+            hasNotifiedEnglishComplete = true;
+            onEnglishComplete?.(parsed.englishText.trim());
+          }
         } else if (eventName === 'error') {
           const errStatus = typeof parsed?.status === 'number' ? parsed.status : undefined;
           const isNotFound = errStatus === 404 || parsed?.code === 'NOT_FOUND';

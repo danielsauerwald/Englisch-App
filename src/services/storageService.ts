@@ -15,6 +15,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   voiceURI: null,
   speechRate: 1.0,
   allowBargeIn: false,
+  responsePauseSeconds: 1.0,
 };
 
 const INITIAL_VOCABULARY: VocabularyItem[] = [
