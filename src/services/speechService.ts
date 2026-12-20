@@ -86,10 +86,19 @@ class SpeechService {
   private bargeInSpeechStartAt: number | null = null;
   private ignoredResultIndexes: Set<number> = new Set();
 
-  // Native Gemini Audio Playback state
+  // Native Gemini Audio Playback state & pipelined fast-start queue
   private activeAudio: HTMLAudioElement | null = null;
   private activeAudioUrl: string | null = null;
   private ttsAbortController: AbortController | null = null;
+  private naturalQueueAbortControllers: Set<AbortController> = new Set();
+  private naturalQueue: Array<{
+    text: string;
+    fetchPromise: Promise<{ audioBase64: string; mimeType: string } | null>;
+  }> = [];
+  private naturalQueueOptions: NaturalSpeakOptions | null = null;
+  private naturalQueueStreamEnded: boolean = false;
+  private isDrainingNaturalQueue: boolean = false;
+  private hasNotifiedNaturalQueueStart: boolean = false;
 
   // Ready-State & Streaming Speech Queue
   private isAudioReady: boolean = false;
@@ -787,6 +796,21 @@ class SpeechService {
     this.onStreamPlaybackStart = undefined;
     this.onStreamPlaybackEnd = undefined;
 
+    // Abort any prefetched natural queue TTS calls
+    this.naturalQueueAbortControllers.forEach((ctrl) => {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+    });
+    this.naturalQueueAbortControllers.clear();
+    this.naturalQueue = [];
+    this.naturalQueueOptions = null;
+    this.naturalQueueStreamEnded = false;
+    this.isDrainingNaturalQueue = false;
+    this.hasNotifiedNaturalQueueStart = false;
+
     if (this.restartTimeout) {
       clearTimeout(this.restartTimeout);
       this.restartTimeout = null;
@@ -1098,6 +1122,174 @@ class SpeechService {
       } else {
         this.markSpeechEnded(true);
         options.onEnd?.();
+      }
+    }
+  }
+
+  /**
+   * Starts a pipelined natural TTS session so Sentence 1 begins synthesizing the instant it streams in
+   * and plays immediately while the rest of the reply prefetches in parallel.
+   */
+  public beginNaturalQueue(options: NaturalSpeakOptions = {}): number {
+    this.cancelSpeech();
+    const mySessionId = this.streamSessionId;
+    this.isPreparingAudio = true;
+    this.naturalQueueOptions = options;
+    this.naturalQueue = [];
+    this.naturalQueueStreamEnded = false;
+    this.isDrainingNaturalQueue = false;
+    this.hasNotifiedNaturalQueueStart = false;
+    return mySessionId;
+  }
+
+  public enqueueNaturalChunk(sessionId: number, text: string): void {
+    if (sessionId !== this.streamSessionId) return;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
+    const options = this.naturalQueueOptions || {};
+    const rate = Math.max(0.6, Math.min(1.4, options.rate ?? 1.0));
+    const controller = new AbortController();
+    this.naturalQueueAbortControllers.add(controller);
+
+    const fetchPromise = geminiClientService
+      .synthesizeSpeech({
+        text: trimmed,
+        voice: options.aiVoice || 'Kore',
+        language: options.lang || 'en-US',
+        rate,
+        level: options.level,
+        signal: controller.signal,
+      })
+      .then((res) => ({ audioBase64: res.audioBase64, mimeType: res.mimeType }))
+      .catch((err) => {
+        if (!controller.signal.aborted && err?.code !== 'ABORTED') {
+          console.warn('Pipelined TTS chunk fallback:', err?.status || err?.code);
+        }
+        return null;
+      })
+      .finally(() => {
+        this.naturalQueueAbortControllers.delete(controller);
+      });
+
+    this.naturalQueue.push({ text: trimmed, fetchPromise });
+    void this.drainNaturalQueue(sessionId);
+  }
+
+  public endNaturalQueue(sessionId: number): void {
+    if (sessionId !== this.streamSessionId) return;
+    this.naturalQueueStreamEnded = true;
+    if (!this.isDrainingNaturalQueue && this.naturalQueue.length === 0) {
+      const opts = this.naturalQueueOptions;
+      this.naturalQueueOptions = null;
+      this.markSpeechEnded(true);
+      opts?.onEnd?.();
+    }
+  }
+
+  private async drainNaturalQueue(sessionId: number): Promise<void> {
+    if (this.isDrainingNaturalQueue || sessionId !== this.streamSessionId) return;
+    this.isDrainingNaturalQueue = true;
+
+    const options = this.naturalQueueOptions || {};
+    const rate = Math.max(0.6, Math.min(1.4, options.rate ?? 1.0));
+
+    try {
+      while (sessionId === this.streamSessionId && this.naturalQueue.length > 0) {
+        const item = this.naturalQueue.shift()!;
+        const tts = await item.fetchPromise;
+        if (sessionId !== this.streamSessionId) return;
+
+        if (tts?.audioBase64) {
+          const binary = atob(tts.audioBase64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+
+          const blob = new Blob([bytes], { type: tts.mimeType || 'audio/wav' });
+          const url = URL.createObjectURL(blob);
+          const audio = new Audio(url);
+          (audio as any).preservesPitch = true;
+          audio.playbackRate = Math.max(0.7, Math.min(1.3, rate));
+
+          this.activeAudio = audio;
+          this.activeAudioUrl = url;
+
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const settle = () => {
+              if (done) return;
+              done = true;
+              if (this.activeAudio === audio) {
+                this.cleanupActiveAudio();
+              } else {
+                URL.revokeObjectURL(url);
+              }
+              resolve();
+            };
+
+            audio.onplay = () => {
+              if (sessionId !== this.streamSessionId) return;
+              if (!this.hasNotifiedNaturalQueueStart) {
+                this.hasNotifiedNaturalQueueStart = true;
+                this.markSpeechStarted(item.text, sessionId);
+                options.onStart?.();
+              } else {
+                this.currentSpokenText = `${this.currentSpokenText} ${item.text}`.trim();
+              }
+            };
+
+            audio.onended = settle;
+            audio.onerror = settle;
+            audio.play().catch((playErr) => {
+              console.warn('Pipelined audio play() blocked/failed:', playErr);
+              settle();
+            });
+          });
+        } else if (options.allowBrowserFallback !== false && this.isSpeechSynthesisSupported()) {
+          await new Promise<void>((resolve) => {
+            const utterance = new SpeechSynthesisUtterance(item.text);
+            this.currentUtterance = utterance;
+            utterance.rate = Math.max(0.6, Math.min(1.4, rate));
+            utterance.pitch = 1.0;
+            utterance.lang = options.lang || 'en-US';
+            const voice = this.pickVoice(options.voiceURI, utterance.lang);
+            if (voice) utterance.voice = voice;
+
+            utterance.onstart = () => {
+              if (sessionId !== this.streamSessionId) return;
+              if (!this.hasNotifiedNaturalQueueStart) {
+                this.hasNotifiedNaturalQueueStart = true;
+                this.markSpeechStarted(item.text, sessionId);
+                options.onStart?.();
+              } else {
+                this.currentSpokenText = `${this.currentSpokenText} ${item.text}`.trim();
+              }
+            };
+            utterance.onend = () => {
+              this.currentUtterance = null;
+              resolve();
+            };
+            utterance.onerror = () => {
+              this.currentUtterance = null;
+              resolve();
+            };
+            window.speechSynthesis.speak(utterance);
+          });
+        }
+      }
+    } finally {
+      this.isDrainingNaturalQueue = false;
+      if (sessionId === this.streamSessionId) {
+        if (this.naturalQueue.length > 0) {
+          void this.drainNaturalQueue(sessionId);
+        } else if (this.naturalQueueStreamEnded) {
+          const opts = this.naturalQueueOptions;
+          this.naturalQueueOptions = null;
+          this.markSpeechEnded(true);
+          opts?.onEnd?.();
+        }
       }
     }
   }

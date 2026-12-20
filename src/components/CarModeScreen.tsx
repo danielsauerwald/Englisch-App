@@ -316,8 +316,8 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   );
 
   /**
-   * Streams text live from /api/chat/stream and starts TTS synthesis immediately
-   * as soon as the English reply finishes streaming (in parallel with German translation).
+   * Streams text from /api/chat/stream, pipelines Sentence 1 TTS immediately for minimal latency,
+   * and reveals the new reply text at the exact instant the AI voice starts playing (0ms gap).
    */
   const sendToGemini = useCallback(
     async (
@@ -363,7 +363,62 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       }
 
       const minutesLeft = Math.max(1, Math.ceil(secondsRemainingRef.current / 60));
-      let hasStartedEarlyTts = false;
+
+      // Pipelined TTS + synchronized text reveal state for this turn
+      let pendingDisplay: {
+        english: string;
+        german?: string;
+        correctionFeedback?: string;
+      } | null = null;
+      let hasRevealedDisplay = false;
+      let naturalQueueId: number | null = null;
+      let firstSentenceEnqueued = '';
+      let hasEnqueuedRemainder = false;
+
+      const revealNow = () => {
+        if (controller.signal.aborted || !pendingDisplay) return;
+        hasRevealedDisplay = true;
+        setLastAiResponse({ ...pendingDisplay });
+      };
+
+      const ensureQueueStarted = (): number => {
+        if (naturalQueueId !== null) return naturalQueueId;
+        naturalQueueId = speechService.beginNaturalQueue({
+          aiVoice: selectedVoiceRef.current,
+          level: settings.level,
+          voiceURI: settings.voiceURI,
+          rate: currentSpeedRef.current,
+          lang: 'en-US',
+          onStart: () => {
+            if (controller.signal.aborted) return;
+            updateSessionPhase('speaking');
+            setStatusMessage(`KI spricht (${selectedVoiceRef.current})`);
+            // Reveal the reply text at the EXACT millisecond voice audio starts playing!
+            revealNow();
+          },
+          onEnd: () => {
+            if (controller.signal.aborted) return;
+            if (!hasRevealedDisplay) revealNow();
+            updateSessionPhase('ready');
+            speechService.setMicInputMuted(false);
+            if (!isUserPausedRef.current) {
+              speechService.setAutoListen(true);
+              setStatusMessage('Höre zu – du kannst sprechen');
+            }
+          },
+          onError: () => {
+            if (controller.signal.aborted) return;
+            if (!hasRevealedDisplay) revealNow();
+            updateSessionPhase('ready');
+            speechService.setMicInputMuted(false);
+            if (!isUserPausedRef.current) {
+              speechService.setAutoListen(true);
+              setStatusMessage('Höre zu – du kannst sprechen');
+            }
+          },
+        });
+        return naturalQueueId;
+      };
 
       try {
         const data = await geminiClientService.chatStream({
@@ -383,20 +438,55 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
             }
           },
           onPartialText: (englishSoFar: string) => {
-            if (!controller.signal.aborted) {
-              setLastAiResponse((prev) => ({
-                ...prev,
-                english: englishSoFar,
-                german: undefined,
-                correctionFeedback: undefined,
-              }));
+            if (controller.signal.aborted || !englishSoFar.trim()) return;
+            pendingDisplay = {
+              english: englishSoFar,
+              german: pendingDisplay?.german,
+              correctionFeedback: pendingDisplay?.correctionFeedback,
+            };
+            // Only live-update the card once audio playback has actually started
+            if (hasRevealedDisplay) {
+              setLastAiResponse({ ...pendingDisplay });
+            }
+          },
+          onSentenceReady: (sentence: string) => {
+            if (controller.signal.aborted) return;
+            const cleanSentence = sentence.trim();
+            // Prefetch Sentence 1 immediately while the rest of the reply is still streaming
+            if (!firstSentenceEnqueued && cleanSentence) {
+              firstSentenceEnqueued = cleanSentence;
+              const qId = ensureQueueStarted();
+              speechService.enqueueNaturalChunk(qId, cleanSentence);
             }
           },
           onEnglishComplete: (fullEnglishText: string) => {
-            if (!controller.signal.aborted && !hasStartedEarlyTts && fullEnglishText.trim()) {
-              hasStartedEarlyTts = true;
-              speakAiText(fullEnglishText.trim());
+            if (controller.signal.aborted || hasEnqueuedRemainder) return;
+            const cleanFull = fullEnglishText.trim();
+            if (!cleanFull) return;
+
+            pendingDisplay = {
+              english: cleanFull,
+              german: pendingDisplay?.german,
+              correctionFeedback: pendingDisplay?.correctionFeedback,
+            };
+            if (hasRevealedDisplay) {
+              setLastAiResponse({ ...pendingDisplay });
             }
+
+            hasEnqueuedRemainder = true;
+            const qId = ensureQueueStarted();
+            if (!firstSentenceEnqueued) {
+              firstSentenceEnqueued = cleanFull;
+              speechService.enqueueNaturalChunk(qId, cleanFull);
+            } else {
+              const remainder = cleanFull.startsWith(firstSentenceEnqueued)
+                ? cleanFull.slice(firstSentenceEnqueued.length).trim()
+                : cleanFull.replace(firstSentenceEnqueued, '').trim();
+              if (remainder) {
+                speechService.enqueueNaturalChunk(qId, remainder);
+              }
+            }
+            speechService.endNaturalQueue(qId);
           },
         });
 
@@ -424,19 +514,35 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         };
 
         setMessages((prev) => [...prev, assistantMsg]);
-        setLastAiResponse({
+        pendingDisplay = {
           english: assistantText,
           german: germanText,
           correctionFeedback,
-        });
+        };
         pendingRetryTurnRef.current = null;
         setApiError(null);
         setApiErrorDiag(null);
 
-        // If English didn't already trigger early TTS (e.g. english_only mode), start TTS now
-        if (!hasStartedEarlyTts) {
-          hasStartedEarlyTts = true;
-          speakAiText(assistantText);
+        // If audio already started speaking, immediately show full English + German translation
+        if (hasRevealedDisplay) {
+          setLastAiResponse({ ...pendingDisplay });
+        }
+
+        // Fallback if onEnglishComplete did not fire (e.g., short 1-chunk stream)
+        if (!hasEnqueuedRemainder) {
+          hasEnqueuedRemainder = true;
+          const qId = ensureQueueStarted();
+          if (!firstSentenceEnqueued) {
+            speechService.enqueueNaturalChunk(qId, assistantText);
+          } else {
+            const remainder = assistantText.startsWith(firstSentenceEnqueued)
+              ? assistantText.slice(firstSentenceEnqueued.length).trim()
+              : assistantText.replace(firstSentenceEnqueued, '').trim();
+            if (remainder) {
+              speechService.enqueueNaturalChunk(qId, remainder);
+            }
+          }
+          speechService.endNaturalQueue(qId);
         }
       } catch (err: any) {
         if (controller.signal.aborted || err?.code === 'ABORTED') {
@@ -459,7 +565,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         }
       }
     },
-    [settings, speakAiText, updateSessionPhase]
+    [settings, updateSessionPhase]
   );
 
   // Manual Retry handler
@@ -847,16 +953,16 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   };
 
   return (
-    <div className="min-h-screen w-full max-w-full bg-slate-950 text-slate-200 flex flex-col justify-between p-3 sm:p-4 select-none overflow-x-hidden relative">
-      {/* 1. COMPACT, RESPONSIVE TOP COCKPIT BAR (fits 100% on narrow phone screens, calm night colors) */}
-      <div className="z-20 w-full max-w-2xl mx-auto bg-slate-900/90 border border-slate-800/90 rounded-2xl p-2.5 sm:p-3 shadow-lg space-y-2">
+    <div className="min-h-screen w-full max-w-full bg-slate-950 text-slate-100 flex flex-col justify-between p-3 sm:p-4 select-none overflow-x-hidden relative">
+      {/* 1. COMPACT, MODERN RESPONSIVE TOP COCKPIT BAR (fits 100% on narrow phones, refined dark glass) */}
+      <div className="z-20 w-full max-w-2xl mx-auto bg-slate-900/85 backdrop-blur-md border border-slate-800/90 ring-1 ring-white/[0.03] rounded-2xl p-2.5 sm:p-3 shadow-xl space-y-2">
         {/* Row 1: Level | Countdown Timer (always fully visible) | WakeLock & Exit */}
         <div className="flex items-center justify-between gap-2 w-full min-w-0">
           <div className="flex items-center gap-1.5 shrink-0">
-            <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 font-bold text-xs tracking-wide">
+            <span className="px-2.5 py-1 rounded-lg bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 font-extrabold text-xs tracking-wide">
               {settings.level}
             </span>
-            <span className="hidden sm:inline-block px-2 py-1 rounded-lg bg-slate-950/70 text-slate-400 font-medium text-xs border border-slate-800">
+            <span className="hidden sm:inline-block px-2 py-1 rounded-lg bg-slate-950/70 text-slate-300 font-medium text-xs border border-slate-800">
               {settings.topicMode === 'news'
                 ? 'News'
                 : settings.topicMode === 'business'
@@ -873,27 +979,31 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           <div
             className={`flex items-center gap-1.5 px-3 py-1 rounded-xl font-mono font-bold text-lg sm:text-xl tracking-wider tabular-nums shrink-0 border transition-colors ${
               secondsRemaining <= 120
-                ? 'bg-slate-950 text-amber-300/90 border-amber-500/40'
-                : 'bg-slate-950 text-slate-100 border-slate-700/80'
+                ? 'bg-slate-950/90 text-amber-300 border-amber-500/40'
+                : 'bg-slate-950/90 text-cyan-200 border-cyan-500/25'
             }`}
           >
-            <Clock className="w-4 h-4 text-slate-400 shrink-0" />
+            <Clock
+              className={`w-4 h-4 shrink-0 ${
+                secondsRemaining <= 120 ? 'text-amber-400/90' : 'text-cyan-400/80'
+              }`}
+            />
             <span>{formatTime(secondsRemaining)}</span>
           </div>
 
-          {/* Right: Calm WakeLock indicator & Exit button */}
+          {/* Right: Subtle WakeLock indicator & Exit button */}
           <div className="flex items-center gap-1.5 shrink-0">
             <div
-              className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-950/70 text-slate-400 border border-slate-800 text-[11px] font-medium"
+              className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-emerald-500/10 text-emerald-300/90 border border-emerald-500/25 text-[11px] font-semibold"
               title="Display bleibt aktiv (Wake Lock)"
             >
-              <span className="w-2 h-2 rounded-full bg-slate-400" />
+              <span className="w-2 h-2 rounded-full bg-emerald-400/90" />
               <span className="hidden sm:inline">Aktiv</span>
             </div>
 
             <button
               onClick={onExitWithoutSave}
-              className="w-8 h-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 border border-slate-800 text-xs cursor-pointer shrink-0"
+              className="w-8 h-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 border border-slate-800 text-xs cursor-pointer shrink-0 transition-colors"
               title="Zurück zum Setup"
               aria-label="Zurück zum Setup"
             >
@@ -905,7 +1015,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         {/* Row 2: Compact Audio/Voice Controls (wraps cleanly on small phones) */}
         <div className="flex items-center justify-between gap-1.5 flex-wrap pt-2 border-t border-slate-800/70">
           <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="px-2 py-1 rounded-lg bg-slate-950/80 text-slate-300 font-mono text-[11px] border border-slate-800">
+            <span className="px-2 py-1 rounded-lg bg-slate-950/80 text-cyan-300/90 font-mono text-[11px] border border-slate-800">
               {currentSpeed.toFixed(1)}x
             </span>
 
@@ -913,7 +1023,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
               aria-label="KI-Stimme wählen"
               value={selectedVoice}
               onChange={(e) => handleSelectVoice(e.target.value as AiVoiceName)}
-              className="px-2 py-1 rounded-lg bg-slate-950/80 text-slate-200 font-medium text-[11px] border border-slate-800 focus:outline-none focus:border-slate-600 cursor-pointer"
+              className="px-2 py-1 rounded-lg bg-slate-950/80 text-slate-200 font-medium text-[11px] border border-slate-800 focus:outline-none focus:border-cyan-500/50 cursor-pointer"
               title="KI-Stimme für den nächsten Turn"
             >
               {AI_VOICE_OPTIONS.map((v) => (
@@ -926,7 +1036,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
             <button
               type="button"
               onClick={handleCyclePauseSeconds}
-              className="px-2 py-1 rounded-lg bg-slate-950/80 text-slate-300 hover:text-slate-100 hover:border-slate-700 font-medium text-[11px] border border-slate-800 cursor-pointer transition-colors"
+              className="px-2 py-1 rounded-lg bg-slate-950/80 text-sky-300/90 hover:text-sky-200 hover:border-sky-500/40 font-medium text-[11px] border border-slate-800 cursor-pointer transition-colors"
               title="Antwortpause nach dem Sprechen umschalten"
             >
               Pause: {responsePauseSeconds.toFixed(1)}s
@@ -940,8 +1050,8 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
             onClick={handleToggleAllowBargeIn}
             className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
               allowBargeIn
-                ? 'bg-slate-800 text-slate-100 border-slate-600'
-                : 'bg-slate-950/80 text-slate-400 border-slate-800 hover:border-slate-700'
+                ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                : 'bg-slate-950/80 text-slate-300 border-slate-800 hover:border-slate-700'
             }`}
             title="Unterbrechen erlauben (Standard: AUS zum Echo-Schutz)"
           >
@@ -950,116 +1060,135 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         </div>
       </div>
 
-      {/* Subtle Toast Notification (no bouncing) */}
+      {/* Subtle Toast Notification */}
       {commandFeedback && (
-        <div className="z-30 absolute top-28 left-1/2 -translate-x-1/2 px-4 py-1.5 rounded-full bg-slate-800 text-slate-100 border border-slate-600 font-semibold text-xs shadow-xl flex items-center gap-2">
+        <div className="z-30 absolute top-28 left-1/2 -translate-x-1/2 px-4 py-1.5 rounded-full bg-slate-900/95 text-cyan-200 border border-cyan-500/40 font-semibold text-xs shadow-xl backdrop-blur-md flex items-center gap-2">
+          <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
           <span>{commandFeedback}</span>
         </div>
       )}
 
-      {/* 2. CENTER STAGE: CALM NIGHT-DRIVING ORB & SUBTITLES */}
+      {/* 2. CENTER STAGE: MODERN LUMINOUS-RING ORB & SUBTITLES (dark center, colorful ring, low cabin glare) */}
       <div className="z-10 flex-1 flex flex-col items-center justify-center py-4 px-1 max-w-2xl mx-auto w-full text-center">
-        {/* Calm, low-glare central status orb (unified dark slate palette across all states) */}
+        {/* Modern Ambient Ring Orb: deep dark interior so it doesn't light up the car, refined colored gradient ring */}
         <div className="relative mb-5 flex items-center justify-center">
+          {/* Delicate ambient outer ring (steady, no harsh ping) */}
           <div
-            className={`absolute w-36 h-36 rounded-full border transition-opacity duration-700 pointer-events-none ${
-              isListening && !isUserPaused && !apiError
-                ? 'border-slate-700/70 bg-slate-800/20 opacity-100'
-                : isAiSpeaking && !apiError
-                ? 'border-slate-600/60 bg-slate-800/25 opacity-100'
-                : 'border-slate-800/40 bg-transparent opacity-40'
+            className={`absolute w-40 h-40 sm:w-44 sm:h-44 rounded-full border transition-all duration-700 pointer-events-none ${
+              apiError
+                ? 'border-rose-500/25 bg-rose-500/[0.04]'
+                : isUserPaused
+                ? 'border-slate-800/60 bg-transparent'
+                : isAiSpeaking
+                ? 'border-indigo-400/25 bg-indigo-500/[0.05]'
+                : isAiThinking
+                ? 'border-sky-400/20 bg-sky-500/[0.04]'
+                : 'border-cyan-400/25 bg-cyan-500/[0.05]'
             }`}
           />
 
-          <button
-            onClick={() => {
-              if (apiError) {
-                handleManualRetry();
-              } else if (
-                isAiSpeaking ||
-                speechService.isSpeakingAudio() ||
-                speechService.isPreparingSpeechAudio() ||
-                isAiThinking
-              ) {
-                triggerBargeIn(undefined, true);
-              } else if (isWaitingToSend || speechBufferRef.current.trim().length > 0) {
-                commitBufferedSpeech();
-              } else {
-                handleTogglePause();
-              }
-            }}
-            className={`relative w-28 h-28 sm:w-32 sm:h-32 rounded-full flex flex-col items-center justify-center shadow-xl transition-colors duration-500 border-2 cursor-pointer active:scale-95 ${
+          {/* Gradient Ring Wrapper (sleek 3px luminous ring around matte dark core) */}
+          <div
+            className={`relative p-[3px] rounded-full transition-all duration-700 ${
               apiError
-                ? 'bg-slate-900 border-rose-500/40 text-rose-300'
+                ? 'bg-gradient-to-tr from-rose-500/80 via-rose-400/60 to-orange-400/50 shadow-[0_0_28px_-8px_rgba(244,63,94,0.45)]'
                 : isUserPaused
-                ? 'bg-slate-950 border-slate-800 text-slate-500'
+                ? 'bg-gradient-to-tr from-slate-700 via-slate-800 to-amber-500/35 shadow-none'
                 : isAiSpeaking
-                ? 'bg-slate-900 border-slate-500 text-slate-100'
+                ? 'bg-gradient-to-tr from-indigo-500/85 via-sky-400/75 to-cyan-400/75 shadow-[0_0_30px_-8px_rgba(99,102,241,0.45)]'
+                : isWaitingToSend
+                ? 'bg-gradient-to-tr from-teal-400/90 via-cyan-400/85 to-sky-400/80 shadow-[0_0_28px_-8px_rgba(45,212,191,0.45)]'
                 : isAiThinking
-                ? 'bg-slate-900 border-slate-700 text-slate-300'
-                : 'bg-slate-900 border-slate-600 text-slate-100'
+                ? 'bg-gradient-to-tr from-sky-500/65 via-indigo-400/55 to-cyan-400/50 shadow-[0_0_24px_-10px_rgba(56,189,248,0.35)]'
+                : 'bg-gradient-to-tr from-cyan-400/90 via-sky-500/80 to-blue-500/80 shadow-[0_0_30px_-8px_rgba(34,211,238,0.42)]'
             }`}
           >
-            {apiError ? (
-              <>
-                <RefreshCw className="w-8 h-8" />
-                <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5">
-                  Erneut
-                </span>
-              </>
-            ) : isAiSpeaking ? (
-              <>
-                <Volume2 className="w-8 h-8 text-slate-200" />
-                <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-slate-300">
-                  Spricht
-                </span>
-              </>
-            ) : isWaitingToSend ? (
-              <>
-                <Sparkles className="w-8 h-8 text-slate-200" />
-                <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-slate-300">
-                  Senden
-                </span>
-              </>
-            ) : isUserPaused ? (
-              <>
-                <MicOff className="w-8 h-8" />
-                <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5">
-                  Pausiert
-                </span>
-              </>
-            ) : isAiThinking ? (
-              <>
-                <Sparkles className="w-8 h-8 text-slate-400" />
-                <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-slate-400">
-                  Antwortet…
-                </span>
-              </>
-            ) : isListening ? (
-              <>
-                <Mic className="w-8 h-8 text-slate-100" />
-                <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-slate-300">
-                  Höre zu
-                </span>
-              </>
-            ) : (
-              <>
-                <Radio className="w-8 h-8 text-slate-400" />
-                <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-slate-400">
-                  Bereit
-                </span>
-              </>
-            )}
-          </button>
+            <button
+              onClick={() => {
+                if (apiError) {
+                  handleManualRetry();
+                } else if (
+                  isAiSpeaking ||
+                  speechService.isSpeakingAudio() ||
+                  speechService.isPreparingSpeechAudio() ||
+                  isAiThinking
+                ) {
+                  triggerBargeIn(undefined, true);
+                } else if (isWaitingToSend || speechBufferRef.current.trim().length > 0) {
+                  commitBufferedSpeech();
+                } else {
+                  handleTogglePause();
+                }
+              }}
+              className="relative w-28 h-28 sm:w-32 sm:h-32 rounded-full bg-gradient-to-b from-slate-900 via-slate-950 to-slate-950 flex flex-col items-center justify-center cursor-pointer active:scale-95 transition-transform duration-200"
+            >
+              {apiError ? (
+                <>
+                  <RefreshCw className="w-8 h-8 text-rose-300" />
+                  <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-rose-300/90">
+                    Erneut
+                  </span>
+                </>
+              ) : isAiSpeaking ? (
+                <>
+                  <Volume2 className="w-8 h-8 text-indigo-300" />
+                  <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-indigo-200/90">
+                    Spricht
+                  </span>
+                </>
+              ) : isWaitingToSend ? (
+                <>
+                  <Sparkles className="w-8 h-8 text-teal-300" />
+                  <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-teal-200/90">
+                    Senden
+                  </span>
+                </>
+              ) : isUserPaused ? (
+                <>
+                  <MicOff className="w-8 h-8 text-amber-400/75" />
+                  <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-slate-400">
+                    Pausiert
+                  </span>
+                </>
+              ) : isAiThinking ? (
+                <>
+                  <Sparkles className="w-8 h-8 text-sky-300/85" />
+                  <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-sky-200/80">
+                    Antwortet…
+                  </span>
+                </>
+              ) : isListening ? (
+                <>
+                  <Mic className="w-8 h-8 text-cyan-300" />
+                  <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-cyan-200/90">
+                    Höre zu
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Radio className="w-8 h-8 text-sky-300/75" />
+                  <span className="text-[10px] font-bold uppercase tracking-wider mt-1.5 text-slate-300">
+                    Bereit
+                  </span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
 
-        {/* Concise Calm Status Label + Live Interim Transcript */}
+        {/* Refined Status Pill + Live Interim Transcript */}
         <div className="mb-3 flex flex-col items-center gap-1.5 w-full">
           <span
-            className={`inline-block text-xs uppercase font-bold tracking-wider px-3 py-1 rounded-full border transition-colors duration-300 ${
+            className={`inline-block text-xs uppercase font-bold tracking-wider px-3.5 py-1 rounded-full border transition-colors duration-500 ${
               apiError
-                ? 'bg-slate-900 text-rose-300 border-rose-500/40'
-                : 'bg-slate-900 text-slate-300 border-slate-800'
+                ? 'bg-rose-500/10 text-rose-300 border-rose-500/35'
+                : isUserPaused
+                ? 'bg-amber-500/10 text-amber-300/90 border-amber-500/30'
+                : isAiSpeaking
+                ? 'bg-indigo-500/12 text-indigo-200 border-indigo-400/30'
+                : isAiThinking
+                ? 'bg-sky-500/10 text-sky-200 border-sky-400/25'
+                : 'bg-cyan-500/10 text-cyan-200 border-cyan-500/30'
             }`}
           >
             {statusMessage}
@@ -1067,18 +1196,24 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
 
           {/* Live Zwischentext directly under "Höre zu" */}
           {!isAiSpeaking && !isAiThinking && !apiError && !isUserPaused && (
-            <div className="min-h-[26px] px-3 py-1 rounded-xl bg-slate-900/70 border border-slate-800/80 max-w-full flex items-center justify-center gap-2 text-xs sm:text-sm">
+            <div
+              className={`min-h-[26px] px-3 py-1 rounded-xl bg-slate-900/75 border max-w-full flex items-center justify-center gap-2 text-xs sm:text-sm transition-colors ${
+                interimTranscript || bufferedUserSpeech
+                  ? 'border-cyan-500/35'
+                  : 'border-slate-800/90'
+              }`}
+            >
               <span
                 className={`w-2 h-2 rounded-full shrink-0 ${
                   interimTranscript || bufferedUserSpeech
-                    ? 'bg-slate-200'
+                    ? 'bg-cyan-400'
                     : isListening
-                    ? 'bg-slate-400'
-                    : 'bg-slate-600'
+                    ? 'bg-emerald-400/85'
+                    : 'bg-amber-400/75'
                 }`}
               />
               {interimTranscript || bufferedUserSpeech ? (
-                <span className="text-slate-200 font-medium italic break-words">
+                <span className="text-cyan-100 font-medium italic break-words">
                   „{[bufferedUserSpeech, interimTranscript].filter(Boolean).join(' ')}“
                 </span>
               ) : (
@@ -1090,24 +1225,24 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           )}
         </div>
 
-        {/* Calm Send Confirmation Bar (during user-configured response pause) */}
+        {/* Refined Send Confirmation Bar (during user-configured response pause) */}
         {isWaitingToSend && !isAiSpeaking && !apiError && (
-          <div className="w-full mb-3 bg-slate-900 border border-slate-700 rounded-2xl px-3.5 py-2 flex items-center justify-between shadow-md">
-            <div className="text-xs font-medium text-slate-300 text-left">
+          <div className="w-full mb-3 bg-slate-900/95 border border-cyan-500/35 rounded-2xl px-3.5 py-2 flex items-center justify-between shadow-lg">
+            <div className="text-xs font-medium text-cyan-200/90 text-left">
               Pause ({responsePauseSeconds.toFixed(1)} s) – du kannst noch etwas ergänzen…
             </div>
             <button
               onClick={commitBufferedSpeech}
-              className="py-1.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600 font-bold text-xs active:scale-95 transition shrink-0 ml-2 cursor-pointer"
+              className="py-1.5 px-3 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-400/40 font-bold text-xs active:scale-95 transition shrink-0 ml-2 cursor-pointer"
             >
               Jetzt senden
             </button>
           </div>
         )}
 
-        {/* CALM ERROR CARD */}
+        {/* REFINED ERROR CARD */}
         {apiError ? (
-          <div className="w-full bg-slate-900 border border-rose-500/40 rounded-3xl p-5 sm:p-6 shadow-xl text-left space-y-3">
+          <div className="w-full bg-slate-900/95 border border-rose-500/40 rounded-3xl p-5 sm:p-6 shadow-xl text-left space-y-3">
             <div className="flex items-center gap-2.5 text-rose-300">
               <AlertTriangle className="w-5 h-5 shrink-0" />
               <h3 className="font-bold text-base sm:text-lg text-slate-100">{apiError}</h3>
@@ -1147,7 +1282,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
             <div className="flex flex-col sm:flex-row gap-2 pt-1">
               <button
                 onClick={handleManualRetry}
-                className="flex-1 py-3 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+                className="flex-1 py-3 px-4 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition cursor-pointer"
               >
                 <RefreshCw className="w-4 h-4" />
                 <span>Erneut versuchen</span>
@@ -1161,28 +1296,28 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
             </div>
           </div>
         ) : (
-          /* Calm Dark Subtitle Card */
-          <div className="w-full bg-slate-900/85 border border-slate-800/90 rounded-3xl p-4 sm:p-6 shadow-xl">
+          /* Modern Dark Glass Subtitle Card */
+          <div className="w-full bg-slate-900/85 backdrop-blur-md border border-slate-800/90 ring-1 ring-white/[0.03] rounded-3xl p-4 sm:p-6 shadow-xl">
             <div className="text-lg sm:text-2xl font-bold text-slate-100 leading-relaxed tracking-tight">
               {lastAiResponse.english}
             </div>
 
             {lastAiResponse.correctionFeedback && (
-              <div className="mt-3 pt-2.5 border-t border-slate-800 text-xs sm:text-sm font-medium text-amber-200/80">
+              <div className="mt-3 pt-2.5 border-t border-slate-800/80 text-xs sm:text-sm font-medium text-amber-300/85">
                 💡 {lastAiResponse.correctionFeedback}
               </div>
             )}
 
             {lastAiResponse.german && settings.translationMode !== 'english_only' && (
-              <div className="mt-3 pt-3 border-t border-slate-800 text-sm sm:text-base font-normal text-slate-400 flex items-start justify-center gap-2">
-                <Languages className="w-4 h-4 shrink-0 text-slate-500 mt-0.5" />
+              <div className="mt-3 pt-3 border-t border-slate-800/80 text-sm sm:text-base font-medium text-sky-300/85 flex items-start justify-center gap-2">
+                <Languages className="w-4 h-4 shrink-0 text-sky-400/80 mt-0.5" />
                 <span>{lastAiResponse.german}</span>
               </div>
             )}
 
             {(bufferedUserSpeech || interimTranscript || lastUserSpeech) && (
-              <div className="mt-3.5 pt-3 border-t border-slate-800/60 text-xs sm:text-sm text-slate-400 flex items-center justify-center gap-2">
-                <span className="text-slate-300 font-semibold">Du:</span>
+              <div className="mt-3.5 pt-3 border-t border-slate-800/60 text-xs sm:text-sm text-slate-300 flex items-center justify-center gap-2">
+                <span className="text-cyan-400/90 font-semibold">Du:</span>
                 <span className="italic text-slate-300 font-normal">
                   „{bufferedUserSpeech || interimTranscript || lastUserSpeech}“
                 </span>
@@ -1194,58 +1329,62 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         {/* Spoken Command Reminders */}
         <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5 text-[11px] text-slate-500">
           <span>Sprachbefehle:</span>
-          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-300">
+          <span className="px-2 py-0.5 rounded-md bg-slate-900/90 border border-slate-800 text-cyan-300/80">
             „Langsamer“
           </span>
-          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-300">
+          <span className="px-2 py-0.5 rounded-md bg-slate-900/90 border border-slate-800 text-cyan-300/80">
             „Schneller“
           </span>
-          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-300">
+          <span className="px-2 py-0.5 rounded-md bg-slate-900/90 border border-slate-800 text-cyan-300/80">
             „Wiederholen“
           </span>
-          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-300">
+          <span className="px-2 py-0.5 rounded-md bg-slate-900/90 border border-slate-800 text-cyan-300/80">
             „Übersetzen“
           </span>
-          <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-300">
+          <span className="px-2 py-0.5 rounded-md bg-slate-900/90 border border-slate-800 text-cyan-300/80">
             „Neues Thema“
           </span>
         </div>
       </div>
 
-      {/* 3. BOTTOM CAR COCKPIT CONTROLS (Low-glare dark night palette, no harsh color flashing) */}
+      {/* 3. BOTTOM CAR COCKPIT CONTROLS (Modern dark surfaces with refined colored border & icon accents — zero glaring slabs) */}
       <div className="z-20 max-w-2xl mx-auto w-full space-y-2.5 pb-2">
-        {/* Primary Contextual Cockpit Button (consistent calm dark surface across all states) */}
+        {/* Primary Contextual Cockpit Button */}
         <button
           onClick={handleTogglePause}
-          className={`w-full h-16 sm:h-18 rounded-2xl font-bold text-base sm:text-lg flex items-center justify-center gap-3 shadow-lg border transition-colors duration-300 active:scale-[0.98] cursor-pointer ${
-            isUserPaused
-              ? 'bg-slate-900 border-slate-600 text-slate-100 hover:bg-slate-800'
-              : 'bg-slate-800/95 border-slate-700 text-slate-100 hover:bg-slate-800'
+          className={`w-full h-16 sm:h-18 rounded-2xl font-bold text-base sm:text-lg flex items-center justify-center gap-3 shadow-lg border transition-all duration-300 active:scale-[0.98] cursor-pointer ${
+            isAiSpeaking
+              ? 'bg-gradient-to-r from-slate-900 via-slate-900 to-indigo-950/60 border-indigo-400/40 text-indigo-100 hover:border-indigo-400/60'
+              : isWaitingToSend
+              ? 'bg-gradient-to-r from-slate-900 via-slate-900 to-teal-950/60 border-teal-400/45 text-teal-100 hover:border-teal-400/65'
+              : isUserPaused
+              ? 'bg-gradient-to-r from-slate-900 via-slate-900 to-emerald-950/50 border-emerald-500/40 text-emerald-100 hover:border-emerald-400/60'
+              : 'bg-gradient-to-r from-slate-900 via-slate-900 to-cyan-950/50 border-cyan-500/35 text-slate-100 hover:border-cyan-400/55'
           }`}
         >
           {isAiSpeaking ? (
             <>
-              <Mic className="w-6 h-6 text-slate-200" />
+              <Mic className="w-6 h-6 text-indigo-300" />
               <span>KI unterbrechen</span>
             </>
           ) : isAiThinking ? (
             <>
-              <Mic className="w-6 h-6 text-slate-300" />
+              <Mic className="w-6 h-6 text-sky-300" />
               <span>Abbrechen & sprechen</span>
             </>
           ) : isWaitingToSend ? (
             <>
-              <Sparkles className="w-6 h-6 text-slate-200" />
+              <Sparkles className="w-6 h-6 text-teal-300" />
               <span>Sofort senden</span>
             </>
           ) : isUserPaused ? (
             <>
-              <Mic className="w-6 h-6 text-slate-200" />
+              <Mic className="w-6 h-6 text-emerald-400" />
               <span>Mikrofon fortsetzen</span>
             </>
           ) : (
             <>
-              <MicOff className="w-6 h-6 text-slate-300" />
+              <MicOff className="w-6 h-6 text-cyan-400" />
               <span>Mikrofon pausieren</span>
             </>
           )}
@@ -1255,49 +1394,49 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           <button
             onClick={() => handleVoiceCommand('slower')}
-            className="h-16 rounded-2xl bg-slate-900 border border-slate-800 hover:border-slate-700 hover:bg-slate-800/80 p-2 text-center flex flex-col items-center justify-center gap-0.5 active:scale-95 transition cursor-pointer"
+            className="h-16 rounded-2xl bg-slate-900/90 border border-slate-800/90 hover:border-cyan-500/40 hover:bg-slate-900 p-2 text-center flex flex-col items-center justify-center gap-0.5 active:scale-95 transition cursor-pointer"
           >
-            <Gauge className="w-4 h-4 text-slate-300" />
-            <span className="text-xs font-semibold text-slate-200 leading-tight">Langsamer</span>
-            <span className="text-[10px] text-slate-500">-0.15x Tempo</span>
+            <Gauge className="w-4 h-4 text-cyan-400/90" />
+            <span className="text-xs font-semibold text-slate-100 leading-tight">Langsamer</span>
+            <span className="text-[10px] text-slate-400">-0.15x Tempo</span>
           </button>
 
           <button
             onClick={() => handleVoiceCommand('repeat')}
-            className="h-16 rounded-2xl bg-slate-900 border border-slate-800 hover:border-slate-700 hover:bg-slate-800/80 p-2 text-center flex flex-col items-center justify-center gap-0.5 active:scale-95 transition cursor-pointer"
+            className="h-16 rounded-2xl bg-slate-900/90 border border-slate-800/90 hover:border-cyan-500/40 hover:bg-slate-900 p-2 text-center flex flex-col items-center justify-center gap-0.5 active:scale-95 transition cursor-pointer"
           >
-            <RotateCcw className="w-4 h-4 text-slate-300" />
-            <span className="text-xs font-semibold text-slate-200 leading-tight">Wiederholen</span>
-            <span className="text-[10px] text-slate-500">Noch mal sagen</span>
+            <RotateCcw className="w-4 h-4 text-cyan-400/90" />
+            <span className="text-xs font-semibold text-slate-100 leading-tight">Wiederholen</span>
+            <span className="text-[10px] text-slate-400">Noch mal sagen</span>
           </button>
 
           <button
             onClick={() => handleVoiceCommand('translate')}
-            className="h-16 rounded-2xl bg-slate-900 border border-slate-800 hover:border-slate-700 hover:bg-slate-800/80 p-2 text-center flex flex-col items-center justify-center gap-0.5 active:scale-95 transition cursor-pointer"
+            className="h-16 rounded-2xl bg-slate-900/90 border border-slate-800/90 hover:border-cyan-500/40 hover:bg-slate-900 p-2 text-center flex flex-col items-center justify-center gap-0.5 active:scale-95 transition cursor-pointer"
           >
-            <Languages className="w-4 h-4 text-slate-300" />
-            <span className="text-xs font-semibold text-slate-200 leading-tight">Übersetzen</span>
-            <span className="text-[10px] text-slate-500">Auf Deutsch</span>
+            <Languages className="w-4 h-4 text-cyan-400/90" />
+            <span className="text-xs font-semibold text-slate-100 leading-tight">Übersetzen</span>
+            <span className="text-[10px] text-slate-400">Auf Deutsch</span>
           </button>
 
           <button
             onClick={() => handleVoiceCommand('new_topic')}
-            className="h-16 rounded-2xl bg-slate-900 border border-slate-800 hover:border-slate-700 hover:bg-slate-800/80 p-2 text-center flex flex-col items-center justify-center gap-0.5 active:scale-95 transition cursor-pointer"
+            className="h-16 rounded-2xl bg-slate-900/90 border border-slate-800/90 hover:border-cyan-500/40 hover:bg-slate-900 p-2 text-center flex flex-col items-center justify-center gap-0.5 active:scale-95 transition cursor-pointer"
           >
-            <Shuffle className="w-4 h-4 text-slate-300" />
-            <span className="text-xs font-semibold text-slate-200 leading-tight">
+            <Shuffle className="w-4 h-4 text-cyan-400/90" />
+            <span className="text-xs font-semibold text-slate-100 leading-tight">
               Thema wechseln
             </span>
-            <span className="text-[10px] text-slate-500">Neuer Impuls</span>
+            <span className="text-[10px] text-slate-400">Neuer Impuls</span>
           </button>
         </div>
 
         {/* 1-Click Finish & Evaluate Button */}
         <button
           onClick={handleWrapUpAndFinish}
-          className="w-full h-14 rounded-2xl bg-slate-900/90 hover:bg-slate-800 border border-slate-800 text-slate-300 font-bold text-sm sm:text-base flex items-center justify-center gap-2 transition active:scale-[0.99] cursor-pointer"
+          className="w-full h-14 rounded-2xl bg-slate-900/90 hover:bg-rose-950/30 border border-rose-500/25 hover:border-rose-500/45 text-rose-200/90 font-bold text-sm sm:text-base flex items-center justify-center gap-2 transition active:scale-[0.99] cursor-pointer"
         >
-          <Flag className="w-4 h-4 text-slate-400" />
+          <Flag className="w-4 h-4 text-rose-400/85" />
           <span>Fahrt beenden & Auswertung erstellen</span>
         </button>
       </div>
