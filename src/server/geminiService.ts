@@ -48,22 +48,42 @@ export interface EvaluationResponsePayload {
   }>;
 }
 
-export type GeminiErrorCode = 'OVERLOADED' | 'TIMEOUT' | 'AUTH' | 'ABORTED' | 'UNKNOWN';
+export type GeminiErrorCode =
+  | 'OVERLOADED'
+  | 'TIMEOUT'
+  | 'NOT_FOUND'
+  | 'AUTH'
+  | 'ABORTED'
+  | 'UNKNOWN';
+
+export interface ModelAttemptDiagnostic {
+  role: 'Primary' | 'Fallback';
+  model: string;
+  status: number;
+  errorCode: string;
+}
 
 export class GeminiServiceError extends Error {
   public readonly status: number;
   public readonly code: GeminiErrorCode;
   public readonly retryable: boolean;
+  public readonly attempts?: ModelAttemptDiagnostic[];
 
   constructor(
     message: string,
-    options: { status: number; code: GeminiErrorCode; retryable: boolean }
+    options: {
+      status: number;
+      code: GeminiErrorCode;
+      retryable: boolean;
+      attempts?: ModelAttemptDiagnostic[];
+    }
   ) {
     super(message);
     this.name = 'GeminiServiceError';
     this.status = options.status;
     this.code = options.code;
     this.retryable = options.retryable;
+    this.attempts = options.attempts;
   }
 }
 
@@ -135,6 +155,35 @@ function extractStatusCode(err: any): number {
   if (msg.includes('401') || msg.includes('403') || msg.includes('PERMISSION_DENIED')) return 403;
   if (msg.includes('400') || msg.includes('INVALID_ARGUMENT')) return 400;
   return 500;
+}
+
+function extractErrorCode(err: any, status: number): string {
+  if (err instanceof GeminiServiceError && err.code) {
+    return err.code;
+  }
+  const msg = String(err?.message || err || '').toUpperCase();
+  const knownCodes = [
+    'RESOURCE_EXHAUSTED',
+    'UNAVAILABLE',
+    'DEADLINE_EXCEEDED',
+    'NOT_FOUND',
+    'PERMISSION_DENIED',
+    'INVALID_ARGUMENT',
+    'API_KEY_INVALID',
+    'RATE_LIMIT',
+    'HIGH_DEMAND',
+  ];
+  for (const code of knownCodes) {
+    if (msg.includes(code)) return code;
+  }
+  if (msg.includes('HIGH DEMAND')) return 'HIGH_DEMAND';
+  if (msg.includes('TIMEOUT') || msg.includes('TIMED OUT') || status === 504) return 'TIMEOUT';
+  if (status === 429) return 'RESOURCE_EXHAUSTED';
+  if (status === 503) return 'UNAVAILABLE';
+  if (status === 404) return 'NOT_FOUND';
+  if (status === 401 || status === 403) return 'PERMISSION_DENIED';
+  if (status === 400) return 'INVALID_ARGUMENT';
+  return 'UPSTREAM_ERROR';
 }
 
 function isRetryableError(err: any): boolean {
@@ -254,16 +303,27 @@ function buildAttemptPlan(cfg: ModelRoutingConfig): string[] {
   return models;
 }
 
-function normalizeFinalError(err: any): GeminiServiceError {
+function normalizeFinalError(
+  err: any,
+  attempts?: ModelAttemptDiagnostic[]
+): GeminiServiceError {
+  const safeAttempts = attempts && attempts.length > 0 ? attempts : undefined;
+
   if (err instanceof GeminiServiceError) {
     if (err.code === 'OVERLOADED' || err.code === 'TIMEOUT') {
       return new GeminiServiceError('Modell vorübergehend ausgelastet – erneut versuchen', {
-        status: err.status === 429 ? 429 : 503,
+        status: err.status,
         code: err.code,
         retryable: true,
+        attempts: safeAttempts ?? err.attempts,
       });
     }
-    return err;
+    return new GeminiServiceError(err.message, {
+      status: err.status,
+      code: err.code,
+      retryable: err.retryable,
+      attempts: safeAttempts ?? err.attempts,
+    });
   }
 
   const status = extractStatusCode(err);
@@ -272,22 +332,34 @@ function normalizeFinalError(err: any): GeminiServiceError {
   if (status === 401 || status === 403 || rawMsg.includes('API_KEY_INVALID')) {
     return new GeminiServiceError(
       'API-Schlüssel ungültig oder ohne Berechtigung. Bitte in den Einstellungen prüfen.',
-      { status: 403, code: 'AUTH', retryable: false }
+      { status: 403, code: 'AUTH', retryable: false, attempts: safeAttempts }
     );
+  }
+
+  if (status === 404) {
+    return new GeminiServiceError('Modell vorübergehend ausgelastet – erneut versuchen', {
+      status: 404,
+      code: 'NOT_FOUND',
+      retryable: true,
+      attempts: safeAttempts,
+    });
   }
 
   if (isRetryableError(err) || status === 429 || status === 503 || status === 504) {
     return new GeminiServiceError('Modell vorübergehend ausgelastet – erneut versuchen', {
-      status: status === 429 ? 429 : 503,
+      status: status === 429 ? 429 : status === 504 ? 504 : 503,
       code: status === 504 ? 'TIMEOUT' : 'OVERLOADED',
       retryable: true,
+      attempts: safeAttempts,
     });
   }
 
-  return new GeminiServiceError(
-    rawMsg || 'Verbindung zur KI fehlgeschlagen – bitte erneut versuchen.',
-    { status: 500, code: 'UNKNOWN', retryable: true }
-  );
+  return new GeminiServiceError('Modell vorübergehend ausgelastet – erneut versuchen', {
+    status,
+    code: 'UNKNOWN',
+    retryable: true,
+    attempts: safeAttempts,
+  });
 }
 
 /**
@@ -416,6 +488,7 @@ export async function processChatStream(
   const input = buildCompactVoiceInput(payload);
 
   let lastError: any = null;
+  const attempts: ModelAttemptDiagnostic[] = [];
 
   for (let attemptIdx = 0; attemptIdx < plan.length; attemptIdx++) {
     if (signal?.aborted) {
@@ -427,6 +500,7 @@ export async function processChatStream(
     }
 
     const model = plan[attemptIdx];
+    const role: 'Primary' | 'Fallback' = attemptIdx === 0 ? 'Primary' : 'Fallback';
     let emittedAnyToken = false;
     let accumulated = '';
 
@@ -506,16 +580,20 @@ export async function processChatStream(
         });
       }
 
+      const status = extractStatusCode(err);
+      const errorCode = extractErrorCode(err, status);
+      attempts.push({ role, model, status, errorCode });
+      console.warn('[Gemini chat attempt failed]', { role, model, status, errorCode });
+
       // Never retry mid-stream after tokens have already been sent to the client
       if (emittedAnyToken) {
-        throw normalizeFinalError(err);
+        throw normalizeFinalError(err, attempts);
       }
 
-      const status = extractStatusCode(err);
       const isLastAttempt = attemptIdx >= plan.length - 1;
 
       if (status === 400 || status === 401 || status === 403) {
-        throw normalizeFinalError(err);
+        throw normalizeFinalError(err, attempts);
       }
 
       if (isLastAttempt) {
@@ -538,11 +616,11 @@ export async function processChatStream(
         continue;
       }
 
-      throw normalizeFinalError(err);
+      throw normalizeFinalError(err, attempts);
     }
   }
 
-  throw normalizeFinalError(lastError);
+  throw normalizeFinalError(lastError, attempts);
 }
 
 /**
@@ -621,9 +699,11 @@ Return scores (0-100) for grammarScore, vocabScore, fluencyScore, overallScore; 
   };
 
   let lastError: any = null;
+  const attempts: ModelAttemptDiagnostic[] = [];
 
   for (let attemptIdx = 0; attemptIdx < plan.length; attemptIdx++) {
     const model = plan[attemptIdx];
+    const role: 'Primary' | 'Fallback' = attemptIdx === 0 ? 'Primary' : 'Fallback';
     try {
       const interaction = await withAttemptTimeout(
         (attemptSignal) =>
@@ -664,14 +744,18 @@ Return scores (0-100) for grammarScore, vocabScore, fluencyScore, overallScore; 
     } catch (err: any) {
       lastError = err;
       if (signal?.aborted || err?.code === 'ABORTED') {
-        throw normalizeFinalError(err);
+        throw normalizeFinalError(err, attempts);
       }
 
       const status = extractStatusCode(err);
+      const errorCode = extractErrorCode(err, status);
+      attempts.push({ role, model, status, errorCode });
+      console.warn('[Gemini evaluate attempt failed]', { role, model, status, errorCode });
+
       const isLastAttempt = attemptIdx >= plan.length - 1;
 
       if (status === 400 || status === 401 || status === 403) {
-        throw normalizeFinalError(err);
+        throw normalizeFinalError(err, attempts);
       }
       if (isLastAttempt) break;
       if (status === 404) continue;
@@ -682,9 +766,9 @@ Return scores (0-100) for grammarScore, vocabScore, fluencyScore, overallScore; 
         continue;
       }
 
-      throw normalizeFinalError(err);
+      throw normalizeFinalError(err, attempts);
     }
   }
 
-  throw normalizeFinalError(lastError);
+  throw normalizeFinalError(lastError, attempts);
 }

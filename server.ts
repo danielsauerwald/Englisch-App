@@ -67,10 +67,12 @@ async function startServer() {
         const status = error instanceof GeminiServiceError ? error.status : 500;
         const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
         const retryable = error instanceof GeminiServiceError ? error.retryable : true;
+        const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
         sendEvent('error', {
           status,
           code,
           retryable,
+          attempts,
           message: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
         });
       }
@@ -96,10 +98,13 @@ async function startServer() {
       const status = error instanceof GeminiServiceError ? error.status : 500;
       const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
       const retryable = error instanceof GeminiServiceError ? error.retryable : true;
+      const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
       res.status(status).json({
         error: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
+        status,
         code,
         retryable,
+        attempts,
       });
     }
   });
@@ -119,10 +124,13 @@ async function startServer() {
       const status = error instanceof GeminiServiceError ? error.status : 500;
       const code = error instanceof GeminiServiceError ? error.code : 'UNKNOWN';
       const retryable = error instanceof GeminiServiceError ? error.retryable : true;
+      const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
       res.status(status).json({
         error: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
+        status,
         code,
         retryable,
+        attempts,
       });
     }
   });

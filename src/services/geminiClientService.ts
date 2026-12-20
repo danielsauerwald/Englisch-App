@@ -35,18 +35,54 @@ export interface EvaluationResponse {
   }>;
 }
 
-export type ClientErrorCode = 'OVERLOADED' | 'TIMEOUT' | 'AUTH' | 'ABORTED' | 'NETWORK' | 'UNKNOWN';
+export type ClientErrorCode =
+  | 'OVERLOADED'
+  | 'TIMEOUT'
+  | 'NOT_FOUND'
+  | 'AUTH'
+  | 'ABORTED'
+  | 'NETWORK'
+  | 'UNKNOWN';
+
+export interface ModelAttemptDiagnostic {
+  role: 'Primary' | 'Fallback';
+  model: string;
+  status: number;
+  errorCode: string;
+}
 
 export class GeminiClientError extends Error {
   public readonly code: ClientErrorCode;
   public readonly retryable: boolean;
+  public readonly status?: number;
+  public readonly attempts?: ModelAttemptDiagnostic[];
 
-  constructor(message: string, code: ClientErrorCode = 'UNKNOWN', retryable = true) {
+  constructor(
+    message: string,
+    code: ClientErrorCode = 'UNKNOWN',
+    retryable = true,
+    details?: { status?: number; attempts?: ModelAttemptDiagnostic[] }
+  ) {
     super(message);
     this.name = 'GeminiClientError';
     this.code = code;
     this.retryable = retryable;
+    this.status = details?.status;
+    this.attempts = details?.attempts;
   }
+}
+
+export function formatErrorDiagnostics(err: unknown): string | null {
+  if (!(err instanceof GeminiClientError)) return null;
+  if (err.attempts && err.attempts.length > 0) {
+    return err.attempts
+      .map((a) => `${a.role}: ${a.model} (${a.status} ${a.errorCode})`)
+      .join(' | ');
+  }
+  if (err.status) {
+    return `HTTP ${err.status} (${err.code})`;
+  }
+  return err.code && err.code !== 'UNKNOWN' ? err.code : null;
 }
 
 const DEFAULT_OVERLOAD_MESSAGE = 'Modell vorübergehend ausgelastet – erneut versuchen';
@@ -238,17 +274,26 @@ export const geminiClientService = {
 
       if (!response.ok) {
         const errBody = await response.json().catch(() => null);
+        const attempts = Array.isArray(errBody?.attempts)
+          ? (errBody.attempts as ModelAttemptDiagnostic[])
+          : undefined;
         if (response.status === 429 || response.status === 503 || response.status === 504) {
           throw new GeminiClientError(
             errBody?.error || DEFAULT_OVERLOAD_MESSAGE,
             response.status === 504 ? 'TIMEOUT' : 'OVERLOADED',
-            true
+            true,
+            { status: response.status, attempts }
           );
         }
         throw new GeminiClientError(
           errBody?.error || DEFAULT_OVERLOAD_MESSAGE,
-          response.status === 403 || response.status === 401 ? 'AUTH' : 'UNKNOWN',
-          response.status >= 500
+          response.status === 404
+            ? 'NOT_FOUND'
+            : response.status === 403 || response.status === 401
+            ? 'AUTH'
+            : 'UNKNOWN',
+          response.status >= 500 || response.status === 404,
+          { status: response.status, attempts }
         );
       }
 
@@ -307,7 +352,13 @@ export const geminiClientService = {
           streamState.streamError = new GeminiClientError(
             parsed?.message || DEFAULT_OVERLOAD_MESSAGE,
             (parsed?.code as ClientErrorCode) || 'OVERLOADED',
-            parsed?.retryable ?? true
+            parsed?.retryable ?? true,
+            {
+              status: typeof parsed?.status === 'number' ? parsed.status : undefined,
+              attempts: Array.isArray(parsed?.attempts)
+                ? (parsed.attempts as ModelAttemptDiagnostic[])
+                : undefined,
+            }
           );
         }
       };
@@ -358,7 +409,7 @@ export const geminiClientService = {
       }
 
       if (connectTimedOut || totalGuard.isTimedOut() || err?.name === 'AbortError') {
-        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'TIMEOUT', true);
+        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'TIMEOUT', true, { status: 504 });
       }
 
       throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true);
@@ -398,7 +449,13 @@ export const geminiClientService = {
           data?.error || DEFAULT_OVERLOAD_MESSAGE,
           (data?.code as ClientErrorCode) ||
             (response.status === 429 || response.status === 503 ? 'OVERLOADED' : 'UNKNOWN'),
-          data?.retryable ?? true
+          data?.retryable ?? true,
+          {
+            status: response.status,
+            attempts: Array.isArray(data?.attempts)
+              ? (data.attempts as ModelAttemptDiagnostic[])
+              : undefined,
+          }
         );
       }
 
@@ -409,7 +466,7 @@ export const geminiClientService = {
         throw new GeminiClientError('Auswertung abgebrochen.', 'ABORTED', false);
       }
       if (guard.isTimedOut() || err?.name === 'AbortError') {
-        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'TIMEOUT', true);
+        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'TIMEOUT', true, { status: 504 });
       }
       throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true);
     } finally {

@@ -17,7 +17,11 @@ import {
 import { UserSettings, ConversationMessage } from '../types/index.ts';
 import { speechService, VoiceCommandType } from '../services/speechService.ts';
 import { wakeLockService } from '../services/wakeLockService.ts';
-import { geminiClientService, GeminiClientError } from '../services/geminiClientService.ts';
+import {
+  geminiClientService,
+  GeminiClientError,
+  formatErrorDiagnostics,
+} from '../services/geminiClientService.ts';
 
 interface CarModeScreenProps {
   settings: UserSettings;
@@ -47,6 +51,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   const [interimTranscript, setInterimTranscript] = useState('');
   const [lastUserSpeech, setLastUserSpeech] = useState('');
   const [apiError, setApiError] = useState<string | null>(null);
+  const [apiErrorDetails, setApiErrorDetails] = useState<string | null>(null);
 
   // 3.5s Denkpause (Extended thinking buffer before sending to Gemini)
   const [silenceCountdown, setSilenceCountdown] = useState<number | null>(null);
@@ -218,6 +223,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       activeRequestAbortRef.current = controller;
 
       setApiError(null);
+      setApiErrorDetails(null);
       pendingRetryTurnRef.current = {
         userText,
         overrideTopicMode,
@@ -341,6 +347,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         });
         pendingRetryTurnRef.current = null;
         setApiError(null);
+        setApiErrorDetails(null);
 
         if (streamSessionId !== null) {
           speechService.endStreamSession(streamSessionId);
@@ -363,6 +370,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
             ? err.message
             : 'Modell vorübergehend ausgelastet – erneut versuchen';
         setApiError(message);
+        setApiErrorDetails(formatErrorDiagnostics(err));
         setSessionPhase('error');
         setStatusMessage('Modell vorübergehend ausgelastet – erneut versuchen');
       } finally {
@@ -392,6 +400,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   // Dismiss error and continue speaking seamlessly
   const handleDismissErrorAndListen = useCallback(() => {
     setApiError(null);
+    setApiErrorDetails(null);
     setSessionPhase('ready');
     setIsUserPaused(false);
     speechService.setAutoListen(true);
@@ -464,6 +473,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       speechService.cancelSpeech();
       setSessionPhase('ready');
       setApiError(null);
+      setApiErrorDetails(null);
       setStatusMessage('Unterbrochen – Höre dir zu...');
       speechService.startListening(true);
     }
@@ -501,6 +511,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       }
       if (apiError) {
         setApiError(null);
+        setApiErrorDetails(null);
         setSessionPhase('ready');
       }
       setInterimTranscript(text);
@@ -528,6 +539,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       setLastUserSpeech(newFull);
       setInterimTranscript('');
       setApiError(null);
+      setApiErrorDetails(null);
 
       // Immediate voice commands bypass the Denkpause
       const detected = speechService.detectVoiceCommand(newFull);
@@ -869,6 +881,11 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
               Der automatische Ausweichversuch war nicht erfolgreich. Du kannst den letzten Schritt
               manuell wiederholen oder einfach weitersprechen.
             </p>
+            {apiErrorDetails && (
+              <div className="px-2.5 py-1.5 rounded-lg bg-rose-950/90 border border-rose-500/40 font-mono text-[11px] leading-snug text-rose-200 break-words">
+                {apiErrorDetails}
+              </div>
+            )}
             <div className="flex flex-col sm:flex-row gap-2 pt-1">
               <button
                 onClick={handleManualRetry}
