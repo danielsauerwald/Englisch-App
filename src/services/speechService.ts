@@ -6,7 +6,6 @@ declare global {
   interface Window {
     SpeechRecognition: any;
     webkitSpeechRecognition: any;
-    webkitAudioContext?: typeof AudioContext;
   }
 }
 
@@ -25,10 +24,8 @@ export interface VoiceCommandDetection {
 }
 
 export interface BargeInDetails {
-  reason: 'voice_sustained_volume' | 'voice_transcript' | 'manual_button';
+  reason: 'voice_transcript' | 'manual_button';
   recognizedText: string;
-  volume: number;
-  outputBaselineVolume: number;
   sustainedMs: number;
   msSinceSpeechStart: number;
   timestamp: string;
@@ -63,16 +60,15 @@ interface QueuedChunk {
 }
 
 // Echo protection & robust barge-in tuning constants
-const POST_SPEECH_RESUME_MS = 300; // Wait ~300ms after TTS ends before re-enabling recognition
+const POST_SPEECH_RESUME_MS = 300; // Wait ~300ms after TTS ends before restarting recognition
 const BARGE_IN_GRACE_MS = 1500; // Never interrupt during the first 1.5s of TTS playback
-const BARGE_IN_SUSTAINED_MS = 700; // User must speak continuously for >= 700ms above output level
-const BARGE_IN_GAP_TOLERANCE_MS = 180; // Allow brief consonant gaps within sustained speech
-const TRAILING_ECHO_WINDOW_MS = 900; // Filter residual room/Bluetooth echo right after TTS ends
+const BARGE_IN_SUSTAINED_MS = 700; // User must speak non-echo text for >= 700ms to barge in
 
 class SpeechService {
   private recognition: any = null;
   private recognitionCallbacks: RecognitionCallbacks | null = null;
-  private isRecognitionActive: boolean = false;
+  private isRecognitionRunning: boolean = false;
+  private isStartingRecognition: boolean = false;
   private isSpeaking: boolean = false;
   private currentUtterance: SpeechSynthesisUtterance | null = null;
   private isIntentionalAbort: boolean = false;
@@ -80,25 +76,11 @@ class SpeechService {
   private restartTimeout: ReturnType<typeof setTimeout> | null = null;
   private bargeInGraceTimeout: ReturnType<typeof setTimeout> | null = null;
 
-  // Barge-in & Echo-Protection state (default: OFF to prevent speaker/Bluetooth echo cutoffs)
+  // Barge-in & Echo-Protection state (default: OFF; Echo-Filter only active when speaking AND allowBargeIn === true)
   private allowBargeIn: boolean = false;
   private speechStartedAt: number = 0;
-  private postSpeechIgnoreUntil: number = 0;
   private currentSpokenText: string = '';
-  private recentSpokenText: string = '';
-  private recentSpokenUntil: number = 0;
-
-  // Echo-cancelled microphone stream & RMS volume analyser
-  private micStream: MediaStream | null = null;
-  private audioContext: AudioContext | null = null;
-  private analyserNode: AnalyserNode | null = null;
-  private analyserData: Float32Array<ArrayBuffer> | null = null;
-  private volumePollInterval: ReturnType<typeof setInterval> | null = null;
-  private currentMicRms: number = 0;
-  private ttsEchoBaselineRms: number = 0.015;
-  private sustainedLoudStartAt: number | null = null;
-  private lastLoudSampleAt: number = 0;
-  private pendingBargeInText: string = '';
+  private bargeInSpeechStartAt: number | null = null;
 
   // Native Gemini Audio Playback state
   private activeAudio: HTMLAudioElement | null = null;
@@ -132,6 +114,10 @@ class SpeechService {
 
   public setAutoListen(enabled: boolean): void {
     this.autoListenEnabled = enabled;
+    if (!enabled && this.restartTimeout) {
+      clearTimeout(this.restartTimeout);
+      this.restartTimeout = null;
+    }
   }
 
   public setAllowBargeIn(enabled: boolean): void {
@@ -142,8 +128,7 @@ class SpeechService {
         clearTimeout(this.bargeInGraceTimeout);
         this.bargeInGraceTimeout = null;
       }
-      this.sustainedLoudStartAt = null;
-      this.pendingBargeInText = '';
+      this.bargeInSpeechStartAt = null;
       this.abortListening();
     }
   }
@@ -152,173 +137,8 @@ class SpeechService {
     return this.allowBargeIn;
   }
 
-  public getCurrentMicVolume(): number {
-    return this.currentMicRms;
-  }
-
-  public getOutputBaselineVolume(): number {
-    return this.ttsEchoBaselineRms;
-  }
-
   public getMsSinceSpeechStart(): number {
     return this.speechStartedAt > 0 ? Math.max(0, Date.now() - this.speechStartedAt) : 0;
-  }
-
-  /**
-   * Opens the microphone with browser hardware echo cancellation, noise suppression,
-   * and auto gain control, and monitors live RMS volume for robust barge-in detection.
-   */
-  public async initEchoCancelledMic(): Promise<boolean> {
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      return false;
-    }
-
-    if (this.micStream && this.micStream.active) {
-      if (this.audioContext && this.audioContext.state === 'suspended') {
-        this.audioContext.resume().catch(() => {});
-      }
-      return true;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-
-      this.micStream = stream;
-
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (AudioCtx) {
-        const ctx = new AudioCtx();
-        const source = ctx.createMediaStreamSource(stream);
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 1024;
-        analyser.smoothingTimeConstant = 0.2;
-        source.connect(analyser);
-
-        this.audioContext = ctx;
-        this.analyserNode = analyser;
-        this.analyserData = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
-
-        this.startVolumeMonitor();
-      }
-
-      console.info('[Mikrofon] Echo-Unterdrückung aktiv (echoCancellation, noiseSuppression, autoGainControl).');
-      return true;
-    } catch (err) {
-      console.warn('[Mikrofon] getUserMedia mit Echo-Unterdrückung nicht verfügbar:', err);
-      return false;
-    }
-  }
-
-  public releaseMicMonitor(): void {
-    if (this.volumePollInterval) {
-      clearInterval(this.volumePollInterval);
-      this.volumePollInterval = null;
-    }
-    if (this.micStream) {
-      this.micStream.getTracks().forEach((track) => {
-        try {
-          track.stop();
-        } catch {
-          // ignore
-        }
-      });
-      this.micStream = null;
-    }
-    if (this.audioContext) {
-      this.audioContext.close().catch(() => {});
-      this.audioContext = null;
-    }
-    this.analyserNode = null;
-    this.analyserData = null;
-    this.currentMicRms = 0;
-    this.sustainedLoudStartAt = null;
-    this.pendingBargeInText = '';
-  }
-
-  private startVolumeMonitor(): void {
-    if (this.volumePollInterval) {
-      clearInterval(this.volumePollInterval);
-    }
-
-    this.volumePollInterval = setInterval(() => {
-      if (!this.analyserNode || !this.analyserData) return;
-
-      this.analyserNode.getFloatTimeDomainData(this.analyserData);
-      let sumSquares = 0;
-      for (let i = 0; i < this.analyserData.length; i++) {
-        const sample = this.analyserData[i];
-        sumSquares += sample * sample;
-      }
-      const rms = Math.sqrt(sumSquares / this.analyserData.length);
-      this.currentMicRms = rms;
-
-      if (!this.isSpeakingAudio()) {
-        this.sustainedLoudStartAt = null;
-        return;
-      }
-
-      const now = Date.now();
-      const msSinceStart = now - this.speechStartedAt;
-
-      // First 1.5s grace period: never interrupt, calibrate speaker echo baseline instead
-      if (msSinceStart < BARGE_IN_GRACE_MS) {
-        this.ttsEchoBaselineRms = Math.max(this.ttsEchoBaselineRms * 0.92, rms);
-        this.sustainedLoudStartAt = null;
-        return;
-      }
-
-      if (!this.allowBargeIn) {
-        this.sustainedLoudStartAt = null;
-        return;
-      }
-
-      // Dynamic volume threshold clearly above speaker/Bluetooth echo floor
-      const volumeThreshold = Math.max(0.055, this.ttsEchoBaselineRms * 1.85 + 0.025);
-
-      if (rms >= volumeThreshold) {
-        if (this.sustainedLoudStartAt === null) {
-          this.sustainedLoudStartAt = now;
-        }
-        this.lastLoudSampleAt = now;
-        const sustainedMs = now - this.sustainedLoudStartAt;
-
-        if (sustainedMs >= BARGE_IN_SUSTAINED_MS) {
-          // If speech recognition already saw text that looks like TTS echo, suppress trigger
-          if (this.pendingBargeInText && this.isLikelyTtsEcho(this.pendingBargeInText)) {
-            console.info('[Barge-in Echo-Filter] Lautstärke-Trigger wegen Echo-Text ignoriert:', {
-              recognizedText: this.pendingBargeInText,
-              volume: Number(rms.toFixed(4)),
-              outputBaselineVolume: Number(this.ttsEchoBaselineRms.toFixed(4)),
-            });
-            this.sustainedLoudStartAt = null;
-            this.pendingBargeInText = '';
-            return;
-          }
-
-          this.triggerVoiceBargeIn(
-            'voice_sustained_volume',
-            this.pendingBargeInText,
-            rms,
-            sustainedMs
-          );
-        }
-      } else {
-        if (
-          this.sustainedLoudStartAt !== null &&
-          now - this.lastLoudSampleAt > BARGE_IN_GAP_TOLERANCE_MS
-        ) {
-          this.sustainedLoudStartAt = null;
-        }
-        // Track gentle baseline drift while speaker plays without loud user voice
-        this.ttsEchoBaselineRms = Math.max(0.01, this.ttsEchoBaselineRms * 0.95 + rms * 0.05);
-      }
-    }, 50);
   }
 
   private normalizeWords(text: string): string[] {
@@ -330,27 +150,18 @@ class SpeechService {
   }
 
   /**
-   * Echo-Filter: returns true if recognized text contains words from the currently
-   * (or very recently) spoken TTS sentence, preventing self-interruption from speakers/Bluetooth.
+   * Echo-Filter: ONLY active while TTS playback is actively running AND allowBargeIn === true.
+   * Completely disabled when allowBargeIn is OFF or after playback has ended ("Höre zu").
    */
-  private isLikelyTtsEcho(recognizedText: string, includeRecentWindow = false): boolean {
-    const cleanRecognized = recognizedText.trim();
-    if (!cleanRecognized) return false;
-
-    // Never filter out explicit German/English voice commands after playback
-    if (!this.isSpeakingAudio() && this.detectVoiceCommand(cleanRecognized)) {
+  private isLikelyTtsEchoDuringPlayback(recognizedText: string): boolean {
+    if (!this.allowBargeIn || !this.isSpeakingAudio()) {
       return false;
     }
 
-    const referenceText = this.currentSpokenText
-      ? this.currentSpokenText
-      : includeRecentWindow && Date.now() <= this.recentSpokenUntil
-      ? this.recentSpokenText
-      : '';
+    const cleanRecognized = recognizedText.trim();
+    if (!cleanRecognized || !this.currentSpokenText) return false;
 
-    if (!referenceText) return false;
-
-    const spokenWords = new Set(this.normalizeWords(referenceText));
+    const spokenWords = new Set(this.normalizeWords(this.currentSpokenText));
     if (spokenWords.size === 0) return false;
 
     const recognizedWords = this.normalizeWords(cleanRecognized);
@@ -360,26 +171,13 @@ class SpeechService {
     const hasSignificantMatch = matchedWords.some((w) => w.length >= 3);
     const overlapRatio = matchedWords.length / recognizedWords.length;
 
-    // During active playback: any significant word from the spoken TTS sentence indicates echo
-    if (this.isSpeakingAudio()) {
-      return hasSignificantMatch || overlapRatio >= 0.4;
-    }
-
-    // Right after playback ends: filter only high-overlap residual reverberation
-    return overlapRatio >= 0.6 && matchedWords.length >= 2;
+    return hasSignificantMatch || overlapRatio >= 0.4;
   }
 
-  private triggerVoiceBargeIn(
-    reason: 'voice_sustained_volume' | 'voice_transcript',
-    recognizedText: string,
-    volume: number,
-    sustainedMs: number
-  ): void {
+  private triggerVoiceBargeIn(recognizedText: string, sustainedMs: number): void {
     const details: BargeInDetails = {
-      reason,
+      reason: 'voice_transcript',
       recognizedText: recognizedText.trim() || '(kein Text erkannt)',
-      volume: Number(volume.toFixed(4)),
-      outputBaselineVolume: Number(this.ttsEchoBaselineRms.toFixed(4)),
       sustainedMs: Math.round(sustainedMs),
       msSinceSpeechStart: this.getMsSinceSpeechStart(),
       timestamp: new Date().toISOString(),
@@ -387,22 +185,47 @@ class SpeechService {
 
     console.info('[Barge-in ausgelöst]', details);
 
-    this.sustainedLoudStartAt = null;
-    this.pendingBargeInText = '';
+    this.bargeInSpeechStartAt = null;
     this.cancelSpeech();
     this.recognitionCallbacks?.onBargeIn?.(details);
+  }
+
+  private canListenNow(allowDuringSpeaking = false): boolean {
+    if (!this.autoListenEnabled) return false;
+    if (this.isSpeakingAudio()) {
+      return (
+        allowDuringSpeaking &&
+        this.allowBargeIn &&
+        this.getMsSinceSpeechStart() >= BARGE_IN_GRACE_MS
+      );
+    }
+    return true;
+  }
+
+  private scheduleRestart(delayMs: number, reason: string, allowDuringSpeaking = false): void {
+    if (this.restartTimeout) {
+      clearTimeout(this.restartTimeout);
+      this.restartTimeout = null;
+    }
+
+    this.restartTimeout = setTimeout(() => {
+      this.restartTimeout = null;
+      if (!this.canListenNow(allowDuringSpeaking)) {
+        return;
+      }
+      if (!this.isRecognitionRunning && !this.isStartingRecognition) {
+        this.startListening(allowDuringSpeaking, reason);
+      }
+    }, delayMs);
   }
 
   private markSpeechStarted(spokenText: string, sessionId: number): void {
     this.isSpeaking = true;
     this.speechStartedAt = Date.now();
     this.currentSpokenText = spokenText;
-    this.ttsEchoBaselineRms = Math.max(0.015, this.currentMicRms);
-    this.sustainedLoudStartAt = null;
-    this.lastLoudSampleAt = 0;
-    this.pendingBargeInText = '';
+    this.bargeInSpeechStartAt = null;
 
-    // Always pause SpeechRecognition when audio output starts
+    // Pause SpeechRecognition while app is speaking so speaker/Bluetooth echo cannot interrupt
     this.abortListening();
 
     if (this.bargeInGraceTimeout) {
@@ -410,20 +233,17 @@ class SpeechService {
       this.bargeInGraceTimeout = null;
     }
 
-    if (this.audioContext && this.audioContext.state === 'suspended') {
-      this.audioContext.resume().catch(() => {});
-    }
-
     // Only if user explicitly enabled "Unterbrechen erlauben": re-enable recognition after 1.5s grace period
     if (this.allowBargeIn && this.autoListenEnabled) {
       this.bargeInGraceTimeout = setTimeout(() => {
+        this.bargeInGraceTimeout = null;
         if (
           sessionId === this.streamSessionId &&
           this.isSpeakingAudio() &&
           this.allowBargeIn &&
           this.autoListenEnabled
         ) {
-          this.startListening(true);
+          this.startListening(true, 'barge_in_grace_elapsed');
         }
       }, BARGE_IN_GRACE_MS);
     }
@@ -436,20 +256,19 @@ class SpeechService {
     }
 
     this.isSpeaking = false;
-    this.recentSpokenText = this.currentSpokenText;
-    this.recentSpokenUntil = Date.now() + TRAILING_ECHO_WINDOW_MS;
+    this.currentUtterance = null;
     this.currentSpokenText = '';
-    this.sustainedLoudStartAt = null;
-    this.pendingBargeInText = '';
-    this.postSpeechIgnoreUntil = Date.now() + POST_SPEECH_RESUME_MS;
+    this.bargeInSpeechStartAt = null;
+    // Allow recognition & auto-restart again immediately after audio output ends
+    this.isIntentionalAbort = false;
 
-    if (this.restartTimeout) clearTimeout(this.restartTimeout);
+    if (this.restartTimeout) {
+      clearTimeout(this.restartTimeout);
+      this.restartTimeout = null;
+    }
+
     if (resumeListening && this.autoListenEnabled) {
-      this.restartTimeout = setTimeout(() => {
-        if (!this.isSpeakingAudio() && this.autoListenEnabled) {
-          this.startListening();
-        }
-      }, POST_SPEECH_RESUME_MS);
+      this.scheduleRestart(POST_SPEECH_RESUME_MS, 'post_speech_resume', false);
     }
   }
 
@@ -530,7 +349,8 @@ class SpeechService {
   public detectVoiceCommand(transcript: string): VoiceCommandDetection | null {
     const text = transcript.toLowerCase().trim();
 
-    const slowerMatch = /(sprich\s+langsamer|langsamer\s+bitte|langsamer|speak\s+slower|slow\s+down|a\s+bit\s+slower)/i;
+    const slowerMatch =
+      /(sprich\s+langsamer|langsamer\s+bitte|langsamer|speak\s+slower|slow\s+down|a\s+bit\s+slower)/i;
     if (slowerMatch.test(text)) {
       return {
         command: 'slower',
@@ -539,7 +359,8 @@ class SpeechService {
       };
     }
 
-    const fasterMatch = /(sprich\s+schneller|schneller\s+bitte|schneller|speak\s+faster|speed\s+up|a\s+bit\s+faster)/i;
+    const fasterMatch =
+      /(sprich\s+schneller|schneller\s+bitte|schneller|speak\s+faster|speed\s+up|a\s+bit\s+faster)/i;
     if (fasterMatch.test(text)) {
       return {
         command: 'faster',
@@ -548,7 +369,8 @@ class SpeechService {
       };
     }
 
-    const repeatMatch = /(wiederhole\s+das|wiederholen|noch\s+einmal|sag\s+das\s+nochmal|repeat\s+that|say\s+again|repeat\s+please|one\s+more\s+time)/i;
+    const repeatMatch =
+      /(wiederhole\s+das|wiederholen|noch\s+einmal|sag\s+das\s+nochmal|repeat\s+that|say\s+again|repeat\s+please|one\s+more\s+time)/i;
     if (repeatMatch.test(text)) {
       return {
         command: 'repeat',
@@ -557,7 +379,8 @@ class SpeechService {
       };
     }
 
-    const translateMatch = /(übersetze\s+das|was\s+heißt\s+das|auf\s+deutsch|translate\s+to\s+german|translate\s+that|translate\s+please)/i;
+    const translateMatch =
+      /(übersetze\s+das|was\s+heißt\s+das|auf\s+deutsch|translate\s+to\s+german|translate\s+that|translate\s+please)/i;
     if (translateMatch.test(text)) {
       return {
         command: 'translate',
@@ -566,7 +389,8 @@ class SpeechService {
       };
     }
 
-    const topicMatch = /(neues\s+thema|thema\s+wechseln|anderes\s+thema|change\s+topic|switch\s+topic|next\s+topic)/i;
+    const topicMatch =
+      /(neues\s+thema|thema\s+wechseln|anderes\s+thema|change\s+topic|switch\s+topic|next\s+topic)/i;
     if (topicMatch.test(text)) {
       return {
         command: 'new_topic',
@@ -575,7 +399,8 @@ class SpeechService {
       };
     }
 
-    const finishMatch = /(fahrt\s+beenden|gespräch\s+beenden|training\s+beenden|stop\s+training|finish\s+session|end\s+conversation)/i;
+    const finishMatch =
+      /(fahrt\s+beenden|gespräch\s+beenden|training\s+beenden|stop\s+training|finish\s+session|end\s+conversation)/i;
     if (finishMatch.test(text)) {
       return {
         command: 'finish',
@@ -591,11 +416,14 @@ class SpeechService {
     const isNativePlaying = Boolean(
       this.activeAudio && !this.activeAudio.paused && !this.activeAudio.ended
     );
-    return (
-      this.isSpeaking ||
-      isNativePlaying ||
-      (typeof window !== 'undefined' && Boolean(window.speechSynthesis?.speaking))
+    // Only trust speechSynthesis.speaking if we actually have an active browser utterance
+    // (avoids Android Chrome bug where speechSynthesis.speaking stays stuck at true)
+    const isBrowserUtterancePlaying = Boolean(
+      this.currentUtterance &&
+        typeof window !== 'undefined' &&
+        window.speechSynthesis?.speaking
     );
+    return this.isSpeaking || isNativePlaying || isBrowserUtterancePlaying;
   }
 
   public setActivePlaybackRate(rate: number): void {
@@ -630,26 +458,17 @@ class SpeechService {
     this.recognition.lang = 'en-US';
 
     this.recognition.onstart = () => {
-      this.isRecognitionActive = true;
+      this.isRecognitionRunning = true;
+      this.isStartingRecognition = false;
       this.isIntentionalAbort = false;
+      console.info('[SpeechRecognition] onstart – Mikrofon aktiv', {
+        timestamp: new Date().toISOString(),
+      });
       this.recognitionCallbacks?.onStateChange(true);
-    };
-
-    // Never blind-interrupt on onspeechstart (causes instant speaker/Bluetooth echo cutoffs)
-    this.recognition.onspeechstart = () => {
-      if (this.isSpeakingAudio() || Date.now() < this.postSpeechIgnoreUntil) {
-        return;
-      }
     };
 
     this.recognition.onresult = (event: any) => {
       const now = Date.now();
-
-      // Ignore any buffered/residual recognition input during the 300ms post-speech cooldown
-      if (now < this.postSpeechIgnoreUntil) {
-        return;
-      }
-
       let interim = '';
       let final = '';
 
@@ -665,94 +484,182 @@ class SpeechService {
       const combined = (final || interim).trim();
       if (!combined) return;
 
-      // While TTS is playing: strictly guard against echo
-      if (this.isSpeakingAudio()) {
+      const speakingNow = this.isSpeakingAudio();
+
+      console.info('[SpeechRecognition] Text erkannt', {
+        interim: interim.trim(),
+        final: final.trim(),
+        isSpeaking: speakingNow,
+        allowBargeIn: this.allowBargeIn,
+        timestamp: new Date().toISOString(),
+      });
+
+      // ONLY guard/filter while audio output is actively running
+      if (speakingNow) {
         if (!this.allowBargeIn) {
+          console.info('[SpeechRecognition] Text verworfen: Audioausgabe läuft und Unterbrechen ist AUS', {
+            recognizedText: combined,
+          });
           return;
         }
 
         const msSinceStart = now - this.speechStartedAt;
         if (msSinceStart < BARGE_IN_GRACE_MS) {
+          console.info(
+            '[SpeechRecognition] Text verworfen: innerhalb der 1,5s Sperrfrist nach Ausgabestart',
+            { recognizedText: combined, msSinceSpeechStart: msSinceStart }
+          );
           return;
         }
 
-        if (this.isLikelyTtsEcho(combined)) {
-          console.info('[Barge-in Echo-Filter] Erkannter TTS-Echo-Text ignoriert:', {
-            recognizedText: combined,
-            volume: Number(this.currentMicRms.toFixed(4)),
-            msSinceSpeechStart: msSinceStart,
-          });
+        // Echo-Filter runs ONLY here (active playback + allowBargeIn === true)
+        if (this.isLikelyTtsEchoDuringPlayback(combined)) {
+          console.info(
+            '[SpeechRecognition] Text verworfen: Echo-Filter (enthält Wörter der aktuellen Ausgabe)',
+            { recognizedText: combined, msSinceSpeechStart: msSinceStart }
+          );
+          this.bargeInSpeechStartAt = null;
           return;
         }
 
-        this.pendingBargeInText = combined;
-
-        // Require sustained user speech (>= 700ms) AND volume clearly above output baseline
-        const volumeThreshold = Math.max(0.055, this.ttsEchoBaselineRms * 1.85 + 0.025);
-        const sustainedMs =
-          this.sustainedLoudStartAt !== null ? now - this.sustainedLoudStartAt : 0;
-
-        if (sustainedMs >= BARGE_IN_SUSTAINED_MS && this.currentMicRms >= volumeThreshold) {
-          this.triggerVoiceBargeIn('voice_transcript', combined, this.currentMicRms, sustainedMs);
-          if (interim) this.recognitionCallbacks?.onInterim(interim);
-          if (final) this.recognitionCallbacks?.onFinal(final.trim());
+        if (this.bargeInSpeechStartAt === null) {
+          this.bargeInSpeechStartAt = now;
         }
+        const sustainedMs = now - this.bargeInSpeechStartAt;
+
+        if (sustainedMs < BARGE_IN_SUSTAINED_MS) {
+          console.info(
+            '[SpeechRecognition] Barge-in wartet noch auf durchgehendes Sprechen (>= 700ms)',
+            { recognizedText: combined, sustainedMs }
+          );
+          return;
+        }
+
+        this.triggerVoiceBargeIn(combined, sustainedMs);
+        if (interim.trim()) this.recognitionCallbacks?.onInterim(interim.trim());
+        if (final.trim()) this.recognitionCallbacks?.onFinal(final.trim());
         return;
       }
 
-      // Filter trailing room/Bluetooth reverberation right after playback ends
-      if (this.isLikelyTtsEcho(combined, true)) {
-        console.info('[Echo-Filter] Nachhall-Text ignoriert:', {
-          recognizedText: combined,
-          timestamp: new Date().toISOString(),
-        });
-        return;
+      // Audio playback is NOT running ("Höre zu"): Echo-Filter is completely inactive -> accept ALL input
+      if (interim.trim()) {
+        this.recognitionCallbacks?.onInterim(interim.trim());
       }
-
-      if (interim) {
-        this.recognitionCallbacks?.onInterim(interim);
-      }
-      if (final) {
+      if (final.trim()) {
         this.recognitionCallbacks?.onFinal(final.trim());
       }
     };
 
     this.recognition.onerror = (event: any) => {
-      if (this.isIntentionalAbort || event.error === 'aborted') {
-        return;
+      const errorCode = event?.error || 'unknown';
+      this.isStartingRecognition = false;
+
+      const isFatalPermissionError =
+        errorCode === 'not-allowed' || errorCode === 'service-not-allowed';
+      const willRestart =
+        !isFatalPermissionError &&
+        !this.isIntentionalAbort &&
+        this.canListenNow(this.allowBargeIn);
+
+      console.warn('[SpeechRecognition] onerror', {
+        errorCode,
+        message: event?.message || '',
+        isIntentionalAbort: this.isIntentionalAbort,
+        isSpeaking: this.isSpeakingAudio(),
+        autoListenEnabled: this.autoListenEnabled,
+        willRestart,
+        timestamp: new Date().toISOString(),
+      });
+
+      if (willRestart) {
+        const retryDelay =
+          errorCode === 'audio-capture' || errorCode === 'network' ? 700 : 300;
+        this.scheduleRestart(retryDelay, `onerror:${errorCode}`, this.allowBargeIn);
       }
-      if (event.error === 'no-speech') {
-        return;
+
+      if (isFatalPermissionError || (errorCode !== 'no-speech' && errorCode !== 'aborted')) {
+        this.recognitionCallbacks?.onError(errorCode);
       }
-      console.warn('Speech recognition event error:', event.error);
-      this.recognitionCallbacks?.onError(event.error);
     };
 
     this.recognition.onend = () => {
-      this.isRecognitionActive = false;
+      this.isRecognitionRunning = false;
+      this.isStartingRecognition = false;
+      const willRestart = !this.isIntentionalAbort && this.canListenNow(this.allowBargeIn);
+
+      console.info('[SpeechRecognition] onend', {
+        isIntentionalAbort: this.isIntentionalAbort,
+        isSpeaking: this.isSpeakingAudio(),
+        autoListenEnabled: this.autoListenEnabled,
+        willRestart,
+        timestamp: new Date().toISOString(),
+      });
+
       this.recognitionCallbacks?.onStateChange(false);
 
-      if (!this.isIntentionalAbort && this.autoListenEnabled && !this.isSpeakingAudio()) {
-        if (this.restartTimeout) clearTimeout(this.restartTimeout);
-        this.restartTimeout = setTimeout(() => {
-          if (!this.isSpeakingAudio() && this.autoListenEnabled) {
-            this.startListening();
-          }
-        }, POST_SPEECH_RESUME_MS);
+      if (willRestart) {
+        this.scheduleRestart(250, 'onend_auto_restart', this.allowBargeIn);
       }
     };
   }
 
-  public startListening(force = false): void {
-    if (this.isSpeakingAudio() && (!force || !this.allowBargeIn)) {
+  public startListening(force = false, reason = 'manual'): void {
+    if (!this.recognition) {
+      console.warn('[SpeechRecognition] start() übersprungen: keine Instanz initialisiert');
       return;
     }
-    if (this.recognition && !this.isRecognitionActive) {
-      try {
-        this.isIntentionalAbort = false;
-        this.recognition.start();
-      } catch {
-        // Recognition might already be transitioning
+
+    if (this.isSpeakingAudio() && (!force || !this.allowBargeIn)) {
+      console.info('[SpeechRecognition] start() übersprungen: Audioausgabe läuft', { reason });
+      return;
+    }
+
+    if (this.isRecognitionRunning || this.isStartingRecognition) {
+      console.info('[SpeechRecognition] start() übersprungen: bereits aktiv oder im Startvorgang', {
+        reason,
+        isRecognitionRunning: this.isRecognitionRunning,
+        isStartingRecognition: this.isStartingRecognition,
+      });
+      return;
+    }
+
+    if (this.restartTimeout) {
+      clearTimeout(this.restartTimeout);
+      this.restartTimeout = null;
+    }
+
+    this.isIntentionalAbort = false;
+    this.isStartingRecognition = true;
+
+    console.info('[SpeechRecognition] start() aufgerufen', {
+      reason,
+      allowBargeIn: this.allowBargeIn,
+      timestamp: new Date().toISOString(),
+    });
+
+    try {
+      this.recognition.start();
+    } catch (err: any) {
+      this.isStartingRecognition = false;
+      const isInvalidState =
+        err?.name === 'InvalidStateError' || /already started/i.test(err?.message || '');
+
+      if (isInvalidState) {
+        console.info('[SpeechRecognition] InvalidStateError abgefangen (bereits aktiv/im Übergang)', {
+          reason,
+        });
+        if (!this.isRecognitionRunning && this.canListenNow(force)) {
+          this.scheduleRestart(350, 'retry_after_invalid_state', force);
+        }
+      } else {
+        console.warn('[SpeechRecognition] start() fehlgeschlagen:', {
+          reason,
+          name: err?.name,
+          message: err?.message,
+        });
+        if (this.canListenNow(force)) {
+          this.scheduleRestart(600, 'retry_after_start_error', force);
+        }
       }
     }
   }
@@ -762,8 +669,17 @@ class SpeechService {
       clearTimeout(this.restartTimeout);
       this.restartTimeout = null;
     }
-    if (this.recognition && this.isRecognitionActive) {
-      this.isIntentionalAbort = true;
+    if (this.bargeInGraceTimeout) {
+      clearTimeout(this.bargeInGraceTimeout);
+      this.bargeInGraceTimeout = null;
+    }
+
+    this.isIntentionalAbort = true;
+
+    if (this.recognition && (this.isRecognitionRunning || this.isStartingRecognition)) {
+      console.info('[SpeechRecognition] stop/abort aufgerufen (pausiert)', {
+        timestamp: new Date().toISOString(),
+      });
       try {
         this.recognition.abort();
       } catch {
@@ -773,7 +689,9 @@ class SpeechService {
           // Ignore
         }
       }
-      this.isRecognitionActive = false;
+      this.isRecognitionRunning = false;
+      this.isStartingRecognition = false;
+      this.recognitionCallbacks?.onStateChange(false);
     }
   }
 
@@ -830,8 +748,7 @@ class SpeechService {
     }
     this.isSpeaking = false;
     this.currentSpokenText = '';
-    this.sustainedLoudStartAt = null;
-    this.pendingBargeInText = '';
+    this.bargeInSpeechStartAt = null;
   }
 
   private pickVoice(voiceURI?: string | null, lang?: string): SpeechSynthesisVoice | null {
@@ -968,6 +885,7 @@ class SpeechService {
    */
   public speak(text: string, options: SpeakOptions = {}): void {
     if (!this.isSpeechSynthesisSupported()) {
+      this.markSpeechEnded(true);
       options.onEnd?.();
       return;
     }
@@ -1021,12 +939,13 @@ class SpeechService {
 
   /**
    * Primary natural audio playback using Gemini native TTS (/api/tts, audio/wav).
-   * Pauses SpeechRecognition during playback and resumes ~300ms after audio ends
-   * (or after 1.5s grace period with sustained volume + echo filter when allowBargeIn is enabled).
+   * Pauses SpeechRecognition during playback and reliably restarts it ~300ms after audio ends.
+   * No parallel getUserMedia stream is opened, avoiding microphone conflicts on Android Chrome.
    */
   public async speakNatural(text: string, options: NaturalSpeakOptions = {}): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) {
+      this.markSpeechEnded(true);
       options.onEnd?.();
       return;
     }
