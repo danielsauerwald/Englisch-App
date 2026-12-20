@@ -1,7 +1,12 @@
 /**
  * Centralized Gemini model, endpoint, transport mode, and voice configuration.
- * Shared single source of truth for server and client (never contains API keys).
+ * Single source of truth for server and client (never contains API keys).
  */
+export const MODEL_ID = 'gemini-3.7-flash' as const;
+export const FALLBACK_MODEL_ID = 'gemini-3.5-flash-lite' as const;
+export const TTS_MODEL_ID = 'gemini-3.8-flash-lite-tts' as const;
+export const TTS_FALLBACK_MODEL_ID = 'gemini-3.8-flash-tts' as const;
+
 export const AI_VOICE_OPTIONS = [
   { id: 'Kore', label: 'Kore', description: 'Klar & warm (Standard)' },
   { id: 'Puck', label: 'Puck', description: 'Lebendig & freundlich' },
@@ -18,20 +23,20 @@ export const GEMINI_CONFIG = {
   chat: {
     endpoint: '/api/chat/stream',
     apiMode: 'REST (Interactions API)',
-    primaryModel: 'gemini-helium',
-    fallbackModel: 'gemini-3.5-flash-lite',
+    primaryModel: MODEL_ID,
+    fallbackModel: FALLBACK_MODEL_ID,
   },
   evaluate: {
     endpoint: '/api/evaluate',
     apiMode: 'REST (Interactions API)',
-    primaryModel: 'gemini-helium',
-    fallbackModel: 'gemini-3.5-flash-lite',
+    primaryModel: MODEL_ID,
+    fallbackModel: FALLBACK_MODEL_ID,
   },
   tts: {
     endpoint: '/api/tts',
     apiMode: 'REST (Interactions API v1beta)',
-    primaryModel: 'gemini-3.8-flash-lite-tts',
-    fallbackModel: 'gemini-3.8-flash-tts',
+    primaryModel: TTS_MODEL_ID,
+    fallbackModel: TTS_FALLBACK_MODEL_ID,
     defaultVoice: 'Kore' as AiVoiceName,
   },
 } as const;

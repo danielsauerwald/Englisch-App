@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import {
   GEMINI_CONFIG,
+  FALLBACK_MODEL_ID,
   ALLOWED_AI_VOICES,
   type AiVoiceName,
 } from '../config/geminiConfig.ts';
@@ -207,6 +208,48 @@ function getAudioAiClient(): GoogleGenAI {
   return cachedAudioAiClient;
 }
 
+/**
+ * Safeguard on HTTP 404: fetches GET /v1beta/models once and logs available model names
+ * to the server console without exposing the API key.
+ */
+async function logAvailableModelsOn404(failedModel: string): Promise<void> {
+  try {
+    const apiKey = getValidatedApiKey();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+        method: 'GET',
+        headers: {
+          'x-goog-api-key': apiKey,
+          'User-Agent': 'aistudio-build',
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        console.warn('[Gemini 404 safeguard] GET /v1beta/models failed with HTTP', res.status);
+        return;
+      }
+      const data = (await res.json()) as { models?: Array<{ name?: string }> };
+      const availableModels = (data.models || [])
+        .map((m) => m.name?.replace(/^models\//, '') || '')
+        .filter(Boolean);
+      console.warn(
+        `[Gemini 404 safeguard] Modell-ID "${failedModel}" nicht gefunden. Verfügbare Modelle (${availableModels.length}):`,
+        availableModels.join(', ')
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (lookupErr: any) {
+    console.warn('[Gemini 404 safeguard] Konnte verfügbare Modelle nicht abrufen:', lookupErr?.message);
+  }
+}
+
+function getThinkingLevelForModel(model: string): 'minimal' | 'low' {
+  return model === FALLBACK_MODEL_ID ? 'minimal' : 'low';
+}
+
 function extractStatusCode(err: any): number {
   if (typeof err?.status === 'number') return err.status;
   if (typeof err?.code === 'number') return err.code;
@@ -366,6 +409,13 @@ function buildAttemptPlan(cfg: ModelRoutingConfig): string[] {
   return models;
 }
 
+function buildNotFoundMessage(modelsCalled?: string[]): string {
+  if (modelsCalled && modelsCalled.length > 0) {
+    return `Modell nicht gefunden (404) – verwendete Modell-ID: ${modelsCalled.join(', ')}`;
+  }
+  return NOT_FOUND_ERROR_MESSAGE;
+}
+
 function normalizeFinalError(
   err: any,
   attempts?: ModelAttemptDiagnostic[],
@@ -378,13 +428,14 @@ function normalizeFinalError(
 
   if (err instanceof GeminiServiceError) {
     const resolvedEndpoint = endpoint ?? err.endpoint;
+    const resolvedModels = modelsCalled ?? err.modelsCalled;
     if (err.status === 404 || err.code === 'NOT_FOUND') {
-      return new GeminiServiceError(NOT_FOUND_ERROR_MESSAGE, {
+      return new GeminiServiceError(buildNotFoundMessage(resolvedModels), {
         status: 404,
         code: 'NOT_FOUND',
         retryable: false,
         attempts: safeAttempts ?? err.attempts,
-        modelsCalled: modelsCalled ?? err.modelsCalled,
+        modelsCalled: resolvedModels,
         endpoint: resolvedEndpoint,
       });
     }
@@ -394,7 +445,7 @@ function normalizeFinalError(
         code: err.code,
         retryable: true,
         attempts: safeAttempts ?? err.attempts,
-        modelsCalled: modelsCalled ?? err.modelsCalled,
+        modelsCalled: resolvedModels,
         endpoint: resolvedEndpoint,
       });
     }
@@ -403,7 +454,7 @@ function normalizeFinalError(
       code: err.code,
       retryable: err.retryable,
       attempts: safeAttempts ?? err.attempts,
-      modelsCalled: modelsCalled ?? err.modelsCalled,
+      modelsCalled: resolvedModels,
       endpoint: resolvedEndpoint,
     });
   }
@@ -419,7 +470,7 @@ function normalizeFinalError(
   }
 
   if (status === 404) {
-    return new GeminiServiceError(NOT_FOUND_ERROR_MESSAGE, {
+    return new GeminiServiceError(buildNotFoundMessage(modelsCalled), {
       status: 404,
       code: 'NOT_FOUND',
       retryable: false,
@@ -625,7 +676,7 @@ export async function processChatStream(
               input,
               system_instruction: systemInstruction,
               generation_config: {
-                thinking_level: 'minimal',
+                thinking_level: getThinkingLevelForModel(model),
               },
               stream: true,
               store: false,
@@ -703,8 +754,13 @@ export async function processChatStream(
         throw normalizeFinalError(err, attempts, endpointLabel);
       }
 
-      // Immediately abort on 404 (no blind retry) or auth/bad-request errors
-      if (status === 404 || status === 400 || status === 401 || status === 403) {
+      // Immediately abort on 404 (log available models once via GET /v1beta/models, no blind retry)
+      if (status === 404) {
+        await logAvailableModelsOn404(model);
+        throw normalizeFinalError(err, attempts, endpointLabel);
+      }
+
+      if (status === 400 || status === 401 || status === 403) {
         throw normalizeFinalError(err, attempts, endpointLabel);
       }
 
@@ -822,7 +878,7 @@ Return scores (0-100) for grammarScore, vocabScore, fluencyScore, overallScore; 
               input: `Transcript:\n${conversationText || 'Learner had a brief greeting conversation.'}`,
               system_instruction: systemInstruction,
               generation_config: {
-                thinking_level: 'minimal',
+                thinking_level: getThinkingLevelForModel(model),
               },
               response_format: {
                 type: 'text',
@@ -868,8 +924,13 @@ Return scores (0-100) for grammarScore, vocabScore, fluencyScore, overallScore; 
         endpoint: endpointLabel,
       });
 
-      // Immediately abort on 404 (no blind retry) or auth/bad-request errors
-      if (status === 404 || status === 400 || status === 401 || status === 403) {
+      // Immediately abort on 404 (log available models once, no blind retry)
+      if (status === 404) {
+        await logAvailableModelsOn404(model);
+        throw normalizeFinalError(err, attempts, endpointLabel);
+      }
+
+      if (status === 400 || status === 401 || status === 403) {
         throw normalizeFinalError(err, attempts, endpointLabel);
       }
 
@@ -1013,8 +1074,13 @@ export async function synthesizeSpeech(
         endpoint: endpointLabel,
       });
 
-      // Immediately abort on 404 (no blind retry) or auth/bad-request errors
-      if (status === 404 || status === 400 || status === 401 || status === 403) {
+      // Immediately abort on 404 (log available models once, no blind retry)
+      if (status === 404) {
+        await logAvailableModelsOn404(model);
+        throw normalizeFinalError(err, attempts, endpointLabel);
+      }
+
+      if (status === 400 || status === 401 || status === 403) {
         throw normalizeFinalError(err, attempts, endpointLabel);
       }
 
