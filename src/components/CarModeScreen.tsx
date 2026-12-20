@@ -56,6 +56,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   const [apiErrorDiag, setApiErrorDiag] = useState<{
     statusLine: string | null;
     modelsLine: string | null;
+    endpointLine: string | null;
   } | null>(null);
 
   // 3.5s Denkpause (Extended thinking buffer before sending to Gemini)
@@ -902,11 +903,16 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
                 ? 'Die aufgerufene Modell-ID wurde vom Endpunkt nicht gefunden. Bitte prüfe die Modell-Konfiguration.'
                 : 'Der automatische Ausweichversuch war nicht erfolgreich. Du kannst den letzten Schritt manuell wiederholen oder einfach weitersprechen.'}
             </p>
-            {(apiErrorDiag?.statusLine || apiErrorDiag?.modelsLine) && (
+            {(apiErrorDiag?.statusLine ||
+              apiErrorDiag?.modelsLine ||
+              apiErrorDiag?.endpointLine) && (
               <div className="px-2.5 py-1.5 rounded-lg bg-rose-950/90 border border-rose-500/40 font-mono text-[11px] leading-snug text-rose-200 break-words space-y-0.5">
                 {apiErrorDiag.statusLine && <div>{apiErrorDiag.statusLine}</div>}
                 {apiErrorDiag.modelsLine && (
                   <div className="text-rose-300/90">{apiErrorDiag.modelsLine}</div>
+                )}
+                {apiErrorDiag.endpointLine && (
+                  <div className="text-rose-300/80">{apiErrorDiag.endpointLine}</div>
                 )}
               </div>
             )}

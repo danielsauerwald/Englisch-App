@@ -5,6 +5,7 @@ import {
   CorrectionMode,
   TranslationMode,
 } from '../types/index.ts';
+import { GEMINI_CONFIG } from '../config/geminiConfig.ts';
 
 export interface ChatResponse {
   englishText: string;
@@ -64,6 +65,7 @@ export class GeminiClientError extends Error {
   public readonly status?: number;
   public readonly attempts?: ModelAttemptDiagnostic[];
   public readonly modelsCalled?: string[];
+  public readonly endpoint?: string;
 
   constructor(
     message: string,
@@ -73,6 +75,7 @@ export class GeminiClientError extends Error {
       status?: number;
       attempts?: ModelAttemptDiagnostic[];
       modelsCalled?: string[];
+      endpoint?: string;
     }
   ) {
     super(message);
@@ -82,15 +85,17 @@ export class GeminiClientError extends Error {
     this.status = details?.status;
     this.attempts = details?.attempts;
     this.modelsCalled = details?.modelsCalled;
+    this.endpoint = details?.endpoint;
   }
 }
 
 export function formatErrorDiagnostics(err: unknown): {
   statusLine: string | null;
   modelsLine: string | null;
+  endpointLine: string | null;
 } {
   if (!(err instanceof GeminiClientError)) {
-    return { statusLine: null, modelsLine: null };
+    return { statusLine: null, modelsLine: null, endpointLine: null };
   }
 
   const statusLine =
@@ -110,8 +115,9 @@ export function formatErrorDiagnostics(err: unknown): {
       : [];
 
   const modelsLine = uniqueModels.length > 0 ? `Modell-ID: ${uniqueModels.join(', ')}` : null;
+  const endpointLine = err.endpoint ? `Endpunkt/Modus: ${err.endpoint}` : null;
 
-  return { statusLine, modelsLine };
+  return { statusLine, modelsLine, endpointLine };
 }
 
 const DEFAULT_OVERLOAD_MESSAGE = 'Modell vorübergehend ausgelastet – erneut versuchen';
@@ -280,8 +286,10 @@ export const geminiClientService = {
       totalGuard.controller.abort();
     }, CLIENT_CONNECT_TIMEOUT_MS);
 
+    const chatEndpointLabel = `${GEMINI_CONFIG.chat.apiMode} → ${GEMINI_CONFIG.chat.endpoint}`;
+
     try {
-      const response = await fetch('/api/chat/stream', {
+      const response = await fetch(GEMINI_CONFIG.chat.endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -310,14 +318,16 @@ export const geminiClientService = {
           : undefined;
         const modelsCalled = Array.isArray(errBody?.modelsCalled)
           ? (errBody.modelsCalled as string[])
-          : undefined;
+          : [GEMINI_CONFIG.chat.primaryModel];
+        const endpoint =
+          typeof errBody?.endpoint === 'string' ? errBody.endpoint : chatEndpointLabel;
 
         if (response.status === 404) {
           throw new GeminiClientError(
             errBody?.error || DEFAULT_NOT_FOUND_MESSAGE,
             'NOT_FOUND',
             false,
-            { status: 404, attempts, modelsCalled }
+            { status: 404, attempts, modelsCalled, endpoint }
           );
         }
         if (response.status === 429 || response.status === 503 || response.status === 504) {
@@ -325,19 +335,22 @@ export const geminiClientService = {
             errBody?.error || DEFAULT_OVERLOAD_MESSAGE,
             response.status === 504 ? 'TIMEOUT' : 'OVERLOADED',
             true,
-            { status: response.status, attempts, modelsCalled }
+            { status: response.status, attempts, modelsCalled, endpoint }
           );
         }
         throw new GeminiClientError(
           errBody?.error || DEFAULT_OVERLOAD_MESSAGE,
           response.status === 403 || response.status === 401 ? 'AUTH' : 'UNKNOWN',
           response.status >= 500,
-          { status: response.status, attempts, modelsCalled }
+          { status: response.status, attempts, modelsCalled, endpoint }
         );
       }
 
       if (!response.body) {
-        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true);
+        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true, {
+          modelsCalled: [GEMINI_CONFIG.chat.primaryModel],
+          endpoint: chatEndpointLabel,
+        });
       }
 
       const reader = response.body.getReader();
@@ -401,7 +414,9 @@ export const geminiClientService = {
                 : undefined,
               modelsCalled: Array.isArray(parsed?.modelsCalled)
                 ? (parsed.modelsCalled as string[])
-                : undefined,
+                : [GEMINI_CONFIG.chat.primaryModel],
+              endpoint:
+                typeof parsed?.endpoint === 'string' ? parsed.endpoint : chatEndpointLabel,
             }
           );
         }
@@ -432,7 +447,10 @@ export const geminiClientService = {
 
       const payload = streamState.finalPayload;
       if (!payload || !payload.englishText) {
-        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'OVERLOADED', true);
+        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'OVERLOADED', true, {
+          modelsCalled: [GEMINI_CONFIG.chat.primaryModel],
+          endpoint: chatEndpointLabel,
+        });
       }
 
       const trailingSentence = extractor.flushRemaining(payload.englishText);
@@ -453,10 +471,17 @@ export const geminiClientService = {
       }
 
       if (connectTimedOut || totalGuard.isTimedOut() || err?.name === 'AbortError') {
-        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'TIMEOUT', true, { status: 504 });
+        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'TIMEOUT', true, {
+          status: 504,
+          modelsCalled: [GEMINI_CONFIG.chat.primaryModel],
+          endpoint: chatEndpointLabel,
+        });
       }
 
-      throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true);
+      throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true, {
+        modelsCalled: [GEMINI_CONFIG.chat.primaryModel],
+        endpoint: chatEndpointLabel,
+      });
     } finally {
       clearTimeout(connectTimer);
       totalGuard.cleanup();
@@ -473,8 +498,10 @@ export const geminiClientService = {
     const { messages, level, topic, durationMinutes, signal } = params;
     const guard = createLinkedController(signal, CLIENT_EVAL_TIMEOUT_MS);
 
+    const evalEndpointLabel = `${GEMINI_CONFIG.evaluate.apiMode} → ${GEMINI_CONFIG.evaluate.endpoint}`;
+
     try {
-      const response = await fetch('/api/evaluate', {
+      const response = await fetch(GEMINI_CONFIG.evaluate.endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -506,7 +533,8 @@ export const geminiClientService = {
               : undefined,
             modelsCalled: Array.isArray(data?.modelsCalled)
               ? (data.modelsCalled as string[])
-              : undefined,
+              : [GEMINI_CONFIG.evaluate.primaryModel],
+            endpoint: typeof data?.endpoint === 'string' ? data.endpoint : evalEndpointLabel,
           }
         );
       }
@@ -518,9 +546,16 @@ export const geminiClientService = {
         throw new GeminiClientError('Auswertung abgebrochen.', 'ABORTED', false);
       }
       if (guard.isTimedOut() || err?.name === 'AbortError') {
-        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'TIMEOUT', true, { status: 504 });
+        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'TIMEOUT', true, {
+          status: 504,
+          modelsCalled: [GEMINI_CONFIG.evaluate.primaryModel],
+          endpoint: evalEndpointLabel,
+        });
       }
-      throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true);
+      throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true, {
+        modelsCalled: [GEMINI_CONFIG.evaluate.primaryModel],
+        endpoint: evalEndpointLabel,
+      });
     } finally {
       guard.cleanup();
     }
@@ -539,9 +574,10 @@ export const geminiClientService = {
   }): Promise<SpeechResponse> {
     const { text, voice, language = 'en-US', rate = 1.0, level, signal } = params;
     const guard = createLinkedController(signal, CLIENT_TTS_TIMEOUT_MS);
+    const ttsEndpointLabel = `${GEMINI_CONFIG.tts.apiMode} → ${GEMINI_CONFIG.tts.endpoint}`;
 
     try {
-      const response = await fetch('/api/tts', {
+      const response = await fetch(GEMINI_CONFIG.tts.endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text, voice, language, rate, level }),
@@ -563,7 +599,8 @@ export const geminiClientService = {
               : undefined,
             modelsCalled: Array.isArray(data?.modelsCalled)
               ? (data.modelsCalled as string[])
-              : undefined,
+              : [GEMINI_CONFIG.tts.primaryModel],
+            endpoint: typeof data?.endpoint === 'string' ? data.endpoint : ttsEndpointLabel,
           }
         );
       }
@@ -575,9 +612,16 @@ export const geminiClientService = {
         throw new GeminiClientError('Sprachausgabe abgebrochen.', 'ABORTED', false);
       }
       if (guard.isTimedOut() || err?.name === 'AbortError') {
-        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'TIMEOUT', true, { status: 504 });
+        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'TIMEOUT', true, {
+          status: 504,
+          modelsCalled: [GEMINI_CONFIG.tts.primaryModel],
+          endpoint: ttsEndpointLabel,
+        });
       }
-      throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true);
+      throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true, {
+        modelsCalled: [GEMINI_CONFIG.tts.primaryModel],
+        endpoint: ttsEndpointLabel,
+      });
     } finally {
       guard.cleanup();
     }

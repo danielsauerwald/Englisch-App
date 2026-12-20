@@ -70,12 +70,14 @@ async function startServer() {
         const retryable = error instanceof GeminiServiceError ? error.retryable : true;
         const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
         const modelsCalled = error instanceof GeminiServiceError ? error.modelsCalled : undefined;
+        const endpoint = error instanceof GeminiServiceError ? error.endpoint : 'REST (Interactions API) → /api/chat/stream';
         sendEvent('error', {
           status,
           code,
           retryable,
           attempts,
           modelsCalled,
+          endpoint,
           message: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
         });
       }
@@ -103,6 +105,7 @@ async function startServer() {
       const retryable = error instanceof GeminiServiceError ? error.retryable : true;
       const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
       const modelsCalled = error instanceof GeminiServiceError ? error.modelsCalled : undefined;
+      const endpoint = error instanceof GeminiServiceError ? error.endpoint : 'REST (Interactions API v1beta) → /api/tts';
       res.status(status).json({
         error: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
         status,
@@ -110,6 +113,7 @@ async function startServer() {
         retryable,
         attempts,
         modelsCalled,
+        endpoint,
       });
     }
   });
@@ -131,6 +135,7 @@ async function startServer() {
       const retryable = error instanceof GeminiServiceError ? error.retryable : true;
       const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
       const modelsCalled = error instanceof GeminiServiceError ? error.modelsCalled : undefined;
+      const endpoint = error instanceof GeminiServiceError ? error.endpoint : 'REST (Interactions API) → /api/chat';
       res.status(status).json({
         error: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
         status,
@@ -138,6 +143,7 @@ async function startServer() {
         retryable,
         attempts,
         modelsCalled,
+        endpoint,
       });
     }
   });
@@ -159,6 +165,7 @@ async function startServer() {
       const retryable = error instanceof GeminiServiceError ? error.retryable : true;
       const attempts = error instanceof GeminiServiceError ? error.attempts : undefined;
       const modelsCalled = error instanceof GeminiServiceError ? error.modelsCalled : undefined;
+      const endpoint = error instanceof GeminiServiceError ? error.endpoint : 'REST (Interactions API) → /api/evaluate';
       res.status(status).json({
         error: error?.message || 'Modell vorübergehend ausgelastet – erneut versuchen',
         status,
@@ -166,6 +173,7 @@ async function startServer() {
         retryable,
         attempts,
         modelsCalled,
+        endpoint,
       });
     }
   });

@@ -1,4 +1,5 @@
 import { UserSettings, SessionReport, VocabularyItem, CorrectionItem, LearningStats } from '../types/index.ts';
+import { GEMINI_CONFIG } from '../config/geminiConfig.ts';
 
 const SETTINGS_KEY = 'drive_english_settings_v1';
 const STATS_KEY = 'drive_english_stats_v1';
@@ -10,7 +11,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   customTopic: '',
   correctionMode: 'gentle',
   translationMode: 'with_translation',
-  aiVoice: 'Kore',
+  aiVoice: GEMINI_CONFIG.tts.defaultVoice,
   voiceURI: null,
   speechRate: 1.0,
 };

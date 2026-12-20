@@ -1,3 +1,7 @@
+import { AI_VOICE_OPTIONS, type AiVoiceName } from '../config/geminiConfig.ts';
+
+export { AI_VOICE_OPTIONS, type AiVoiceName };
+
 export type CEFRLevel = 'A2' | 'B1' | 'B2' | 'C1' | 'C2';
 
 export type TopicMode = 'random' | 'news' | 'business' | 'society' | 'custom';
@@ -5,20 +9,6 @@ export type TopicMode = 'random' | 'news' | 'business' | 'society' | 'custom';
 export type CorrectionMode = 'free' | 'gentle' | 'strict';
 
 export type TranslationMode = 'english_only' | 'with_translation' | 'on_demand';
-
-export type AiVoiceName = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Aoede';
-
-export const AI_VOICE_OPTIONS: ReadonlyArray<{
-  id: AiVoiceName;
-  label: string;
-  description: string;
-}> = [
-  { id: 'Kore', label: 'Kore', description: 'Klar & warm (Standard)' },
-  { id: 'Puck', label: 'Puck', description: 'Lebendig & freundlich' },
-  { id: 'Charon', label: 'Charon', description: 'Ruhig & tief' },
-  { id: 'Fenrir', label: 'Fenrir', description: 'Prägnant & deutlich' },
-  { id: 'Aoede', label: 'Aoede', description: 'Sanft & natürlich' },
-];
 
 export interface UserSettings {
   level: CEFRLevel;
