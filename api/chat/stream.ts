@@ -209,9 +209,9 @@ function buildCompactVoiceSystemPrompt(payload: ChatRequestPayload): string {
 
   const translationRule =
     translationMode === 'with_translation'
-      ? 'After the English reply, add a new line starting with "[DE] " and a natural German translation.'
+      ? 'REQUIRED: After your English reply, ALWAYS add a new line starting with "[DE] " followed by a natural German translation of your full English reply.'
       : translationMode === 'on_demand'
-      ? 'Only add a "[DE] " line if the driver asked for a translation.'
+      ? 'Only add a "[DE] " line if the driver asks for a translation.'
       : 'English only. Do not add [DE].';
 
   const paceRule =
@@ -224,6 +224,11 @@ function buildCompactVoiceSystemPrompt(payload: ChatRequestPayload): string {
       ? `Only ${timeRemainingMinutes} min left: wrap up warmly.`
       : '';
 
+  const formatRule =
+    translationMode === 'with_translation'
+      ? 'Output format: plain spoken English first (no markdown, no JSON, no asterisks), then a new line with "[DE] <German translation>" (MANDATORY), and optional "[TIP] ..." on a new line.'
+      : 'Output format: plain spoken English first (no markdown, no JSON, no asterisks). Optional "[DE] ..." on a new line if requested, optional "[TIP] ..." on a new line.';
+
   return [
     `You are DriveEnglish, a hands-free English voice coach for a car driver (CEFR ${level}).`,
     `Topic: ${topicMap[topicMode] || topicMap.random}.`,
@@ -232,7 +237,7 @@ function buildCompactVoiceSystemPrompt(payload: ChatRequestPayload): string {
     correctionRule,
     translationRule,
     wrapUp,
-    'Output format: plain spoken English first (no markdown, no JSON, no asterisks). Optional "[DE] ..." on a new line, optional "[TIP] ..." on a new line.',
+    formatRule,
   ]
     .filter(Boolean)
     .join('\n');
@@ -266,8 +271,13 @@ function parseStructuredVoiceOutput(raw: string): {
   correctionFeedback?: string;
 } {
   const cleaned = raw.trim();
-  const deIndex = cleaned.indexOf('[DE]');
-  const tipIndex = cleaned.indexOf('[TIP]');
+  const deMatch = cleaned.match(/(?:^|\n)\s*(?:\[DE\]|DE:|Deutsch:)\s*/i) || cleaned.match(/\[DE\]\s*/i);
+  const tipMatch = cleaned.match(/(?:^|\n)\s*(?:\[TIP\]|TIP:)\s*/i) || cleaned.match(/\[TIP\]\s*/i);
+
+  const deIndex = deMatch?.index ?? -1;
+  const deContentStart = deMatch && deIndex !== -1 ? deIndex + deMatch[0].length : -1;
+  const tipIndex = tipMatch?.index ?? -1;
+  const tipContentStart = tipMatch && tipIndex !== -1 ? tipIndex + tipMatch[0].length : -1;
 
   const cutIndices = [deIndex, tipIndex].filter((idx) => idx !== -1);
   const firstMarker = cutIndices.length > 0 ? Math.min(...cutIndices) : cleaned.length;
@@ -275,19 +285,21 @@ function parseStructuredVoiceOutput(raw: string): {
   const englishText = cleaned.slice(0, firstMarker).replace(/\*\*/g, '').trim();
 
   let germanTranslation: string | undefined;
-  if (deIndex !== -1) {
+  if (deIndex !== -1 && deContentStart !== -1) {
     const deEnd = tipIndex > deIndex ? tipIndex : cleaned.length;
     germanTranslation = cleaned
-      .slice(deIndex + 4, deEnd)
+      .slice(deContentStart, deEnd)
+      .replace(/\*\*/g, '')
       .replace(/^[:\-\s]+/, '')
       .trim();
   }
 
   let correctionFeedback: string | undefined;
-  if (tipIndex !== -1) {
+  if (tipIndex !== -1 && tipContentStart !== -1) {
     const tipEnd = deIndex > tipIndex ? deIndex : cleaned.length;
     correctionFeedback = cleaned
-      .slice(tipIndex + 5, tipEnd)
+      .slice(tipContentStart, tipEnd)
+      .replace(/\*\*/g, '')
       .replace(/^[:\-\s]+/, '')
       .trim();
   }

@@ -272,19 +272,29 @@ class EnglishStreamSentenceExtractor {
   } {
     this.rawBuffer += chunk;
 
-    const deIdx = this.rawBuffer.indexOf('[DE]');
-    const tipIdx = this.rawBuffer.indexOf('[TIP]');
-    const markers = [deIdx, tipIdx].filter((i) => i !== -1);
+    const deMatch =
+      this.rawBuffer.match(/(?:^|\n)\s*(?:\[DE\]|DE:|Deutsch:)/i) || this.rawBuffer.match(/\[DE\]/i);
+    const tipMatch =
+      this.rawBuffer.match(/(?:^|\n)\s*(?:\[TIP\]|TIP:)/i) || this.rawBuffer.match(/\[TIP\]/i);
+    const markers = [deMatch?.index ?? -1, tipMatch?.index ?? -1].filter((i) => i !== -1);
 
     let safeEnd = this.rawBuffer.length;
     if (markers.length > 0) {
       this.reachedMetaSection = true;
       safeEnd = Math.min(...markers);
     } else {
-      // Hold back trailing partial marker prefix like "[", "[D", "[DE", "[T", "[TI", "[TIP"
+      // Hold back trailing partial marker prefix like "[", "[D", "[DE", "[T", "[TI", "[TIP", "\nDE", "\nDeut"
       const lastBracket = this.rawBuffer.lastIndexOf('[');
       if (lastBracket !== -1 && this.rawBuffer.length - lastBracket <= 5) {
         safeEnd = lastBracket;
+      } else {
+        const lastNewline = this.rawBuffer.lastIndexOf('\n');
+        if (lastNewline !== -1 && this.rawBuffer.length - lastNewline <= 9) {
+          const tail = this.rawBuffer.slice(lastNewline + 1).trim();
+          if (/^(de|deutsch|tip)/i.test(tail)) {
+            safeEnd = lastNewline;
+          }
+        }
       }
     }
 

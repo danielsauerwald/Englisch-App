@@ -85,6 +85,8 @@ class SpeechService {
   private currentSpokenText: string = '';
   private bargeInSpeechStartAt: number | null = null;
   private ignoredResultIndexes: Set<number> = new Set();
+  private consumedResultIndexes: Set<number> = new Set();
+  private lastResultCount: number = 0;
 
   // Native Gemini Audio Playback state & pipelined fast-start streaming PCM queue
   private activeAudio: HTMLAudioElement | null = null;
@@ -97,6 +99,7 @@ class SpeechService {
   private naturalQueueAbortControllers: Set<AbortController> = new Set();
   private naturalQueue: Array<{
     text: string;
+    lang?: string;
     chunks: Array<{ pcmBase64: string; sampleRate: number }>;
     done: boolean;
     failed: boolean;
@@ -209,6 +212,11 @@ class SpeechService {
    */
   public setMicInputMuted(muted: boolean): void {
     this.isMicInputMuted = Boolean(muted);
+    if (this.isMicInputMuted && this.lastResultCount > 0) {
+      for (let i = 0; i < this.lastResultCount; ++i) {
+        this.ignoredResultIndexes.add(i);
+      }
+    }
     if (!this.isMicInputMuted && this.autoListenEnabled && !this.isSpeakingAudio()) {
       if (!this.isRecognitionRunning && !this.isStartingRecognition) {
         this.scheduleRestart(200, 'unmute_ensure_listening', false);
@@ -495,7 +503,7 @@ class SpeechService {
     }
 
     const translateMatch =
-      /(übersetze\s+das|was\s+heißt\s+das|auf\s+deutsch|translate\s+to\s+german|translate\s+that|translate\s+please)/i;
+      /(übersetzen|übersetze(\s+das)?|was\s+heißt\s+das|auf\s+deutsch|german\s+translation|translate(\s+to\s+german|\s+that|\s+please|\s+it)?)/i;
     if (translateMatch.test(text)) {
       return {
         command: 'translate',
@@ -587,6 +595,8 @@ class SpeechService {
       this.isStartingRecognition = false;
       this.isIntentionalAbort = false;
       this.ignoredResultIndexes.clear();
+      this.consumedResultIndexes.clear();
+      this.lastResultCount = 0;
       console.info('[SpeechRecognition] onstart – Mikrofon aktiv', {
         timestamp: new Date().toISOString(),
       });
@@ -596,6 +606,7 @@ class SpeechService {
     this.recognition.onresult = (event: any) => {
       const now = Date.now();
       const speakingNow = this.isSpeakingAudio();
+      this.lastResultCount = event.results?.length || 0;
 
       // 1. Software-muted during AI thinking / TTS preparation or 300ms post-speech cooldown
       if (this.isMicInputMuted || this.isPreparingAudio || now < this.postSpeechIgnoreUntil) {
@@ -608,27 +619,35 @@ class SpeechService {
         return;
       }
 
-      let interim = '';
-      let final = '';
+      const finalParts: string[] = [];
+      const interimParts: string[] = [];
+      const newFinalIndexes: number[] = [];
 
-      for (let i = event.resultIndex; i < event.results.length; ++i) {
-        if (!speakingNow && this.ignoredResultIndexes.has(i)) {
+      // Collect ALL unignored results from 0 so multi-segment interim speech is never truncated
+      for (let i = 0; i < event.results.length; ++i) {
+        if (!speakingNow && (this.ignoredResultIndexes.has(i) || this.consumedResultIndexes.has(i))) {
           continue;
         }
         const result = event.results[i];
+        const transcript = (result?.[0]?.transcript || '').trim();
+        if (!transcript) continue;
+
         if (result.isFinal) {
-          final += result[0].transcript;
+          finalParts.push(transcript);
+          newFinalIndexes.push(i);
         } else {
-          interim += result[0].transcript;
+          interimParts.push(transcript);
         }
       }
 
-      const combined = (final || interim).trim();
+      const final = finalParts.join(' ').trim();
+      const interim = interimParts.join(' ').trim();
+      const combined = [final, interim].filter(Boolean).join(' ').trim();
       if (!combined) return;
 
       console.info('[SpeechRecognition] Text erkannt', {
-        interim: interim.trim(),
-        final: final.trim(),
+        interim,
+        final,
         isSpeaking: speakingNow,
         allowBargeIn: this.allowBargeIn,
         timestamp: new Date().toISOString(),
@@ -679,17 +698,21 @@ class SpeechService {
         }
 
         this.triggerVoiceBargeIn(combined, sustainedMs);
-        if (interim.trim()) this.recognitionCallbacks?.onInterim(interim.trim());
-        if (final.trim()) this.recognitionCallbacks?.onFinal(final.trim());
+        newFinalIndexes.forEach((idx) => this.consumedResultIndexes.add(idx));
+        // Always emit onFinal BEFORE onInterim so ongoing interim words are never overwritten
+        if (final) this.recognitionCallbacks?.onFinal(final);
+        if (interim) this.recognitionCallbacks?.onInterim(interim);
         return;
       }
 
       // 3. Listening state ("Höre zu"): Echo-Filter is completely inactive -> accept ALL new input
-      if (interim.trim()) {
-        this.recognitionCallbacks?.onInterim(interim.trim());
+      newFinalIndexes.forEach((idx) => this.consumedResultIndexes.add(idx));
+      // Always emit onFinal BEFORE onInterim so ongoing interim words are preserved and keep resetting silence timer
+      if (final) {
+        this.recognitionCallbacks?.onFinal(final);
       }
-      if (final.trim()) {
-        this.recognitionCallbacks?.onFinal(final.trim());
+      if (interim) {
+        this.recognitionCallbacks?.onInterim(interim);
       }
     };
 
@@ -1145,24 +1168,27 @@ class SpeechService {
     return mySessionId;
   }
 
-  public enqueueNaturalChunk(sessionId: number, text: string): void {
+  public enqueueNaturalChunk(sessionId: number, text: string, langOverride?: string): void {
     if (sessionId !== this.streamSessionId) return;
     const trimmed = text.trim();
     if (!trimmed) return;
 
     const options = this.naturalQueueOptions || {};
+    const chunkLang = langOverride || options.lang || 'en-US';
     const rate = Math.max(0.6, Math.min(1.4, options.rate ?? 1.0));
     const controller = new AbortController();
     this.naturalQueueAbortControllers.add(controller);
 
     const item: {
       text: string;
+      lang?: string;
       chunks: Array<{ pcmBase64: string; sampleRate: number }>;
       done: boolean;
       failed: boolean;
       notify: (() => void) | null;
     } = {
       text: trimmed,
+      lang: chunkLang,
       chunks: [],
       done: false,
       failed: false,
@@ -1179,7 +1205,7 @@ class SpeechService {
       .synthesizeSpeechStream({
         text: trimmed,
         voice: options.aiVoice || 'Kore',
-        language: options.lang || 'en-US',
+        language: chunkLang,
         rate,
         level: options.level,
         signal: controller.signal,
@@ -1224,7 +1250,8 @@ class SpeechService {
     sessionId: number,
     text: string,
     options: NaturalSpeakOptions,
-    rate: number
+    rate: number,
+    langOverride?: string
   ): Promise<void> {
     if (options.allowBrowserFallback === false || !this.isSpeechSynthesisSupported()) {
       return;
@@ -1234,7 +1261,7 @@ class SpeechService {
       this.currentUtterance = utterance;
       utterance.rate = Math.max(0.6, Math.min(1.4, rate));
       utterance.pitch = 1.0;
-      utterance.lang = options.lang || 'en-US';
+      utterance.lang = langOverride || options.lang || 'en-US';
       const voice = this.pickVoice(options.voiceURI, utterance.lang);
       if (voice) utterance.voice = voice;
 
@@ -1352,7 +1379,7 @@ class SpeechService {
           }
         } else {
           // Streaming PCM unavailable or failed -> instant browser speech fallback (no silent stall)
-          await this.playBrowserFallbackText(sessionId, item.text, options, rate);
+          await this.playBrowserFallbackText(sessionId, item.text, options, rate, item.lang);
         }
       }
 
