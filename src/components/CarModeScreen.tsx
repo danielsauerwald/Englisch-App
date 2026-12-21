@@ -69,6 +69,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   const [isWaitingToSend, setIsWaitingToSend] = useState(false);
   const [bufferedUserSpeech, setBufferedUserSpeech] = useState<string>('');
   const speechBufferRef = useRef<string>('');
+  const interimBufferRef = useRef<string>('');
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Non-blocking initial UI text
@@ -364,6 +365,9 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
 
       const minutesLeft = Math.max(1, Math.ceil(secondsRemainingRef.current / 60));
 
+      const turnStartedAt = Date.now();
+      let firstTokenLogged = false;
+
       // Pipelined TTS + synchronized text reveal state for this turn
       let pendingDisplay: {
         english: string;
@@ -391,6 +395,9 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           lang: 'en-US',
           onStart: () => {
             if (controller.signal.aborted) return;
+            console.info('[Turn Latency] audio started', {
+              totalWaitMs: Date.now() - turnStartedAt,
+            });
             updateSessionPhase('speaking');
             setStatusMessage(`KI spricht (${selectedVoiceRef.current})`);
             // Reveal the reply text at the EXACT millisecond voice audio starts playing!
@@ -439,6 +446,12 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           },
           onPartialText: (englishSoFar: string) => {
             if (controller.signal.aborted || !englishSoFar.trim()) return;
+            if (!firstTokenLogged) {
+              firstTokenLogged = true;
+              console.info('[Turn Latency] first text token', {
+                ttftMs: Date.now() - turnStartedAt,
+              });
+            }
             pendingDisplay = {
               english: englishSoFar,
               german: pendingDisplay?.german,
@@ -455,6 +468,9 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
             // Prefetch Sentence 1 immediately while the rest of the reply is still streaming
             if (!firstSentenceEnqueued && cleanSentence) {
               firstSentenceEnqueued = cleanSentence;
+              console.info('[Turn Latency] sentence 1 ready -> starting streaming TTS', {
+                msSinceSend: Date.now() - turnStartedAt,
+              });
               const qId = ensureQueueStarted();
               speechService.enqueueNaturalChunk(qId, cleanSentence);
             }
@@ -757,26 +773,31 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     [updateSessionPhase]
   );
 
-  // Commit buffered speech after configurable response pause
+  // Commit buffered speech (final + any unfinalized interim) after configurable response pause
   const commitBufferedSpeech = useCallback(() => {
     clearSilenceDebounce();
-    const textToSend = speechBufferRef.current.trim();
+    const combinedText = `${speechBufferRef.current} ${interimBufferRef.current}`.trim();
     speechBufferRef.current = '';
+    interimBufferRef.current = '';
     setBufferedUserSpeech('');
     setInterimTranscript('');
 
-    if (!textToSend) return;
+    if (!combinedText) return;
 
-    const detected = speechService.detectVoiceCommand(textToSend);
+    setLastUserSpeech(combinedText);
+    // Soft-mute immediately so any delayed browser isFinal echo from this same utterance is ignored
+    speechService.setMicInputMuted(true);
+
+    const detected = speechService.detectVoiceCommand(combinedText);
     if (detected) {
       handleVoiceCommand(detected.command);
       return;
     }
 
-    sendToGemini(textToSend);
+    sendToGemini(combinedText);
   }, [clearSilenceDebounce, handleVoiceCommand, sendToGemini]);
 
-  // Handle Interim Speech (accepted unconditionally once audio output has finished)
+  // Handle Interim Speech: resets unified silence timer so road/engine noise never stalls Android Chrome waiting for isFinal
   const handleInterimSpeech = useCallback(
     (text: string) => {
       if (isUserPausedRef.current) return;
@@ -796,14 +817,27 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         setApiErrorDiag(null);
         updateSessionPhase('ready');
       }
-      setInterimTranscript(text);
-      // User keeps talking -> reset response pause timer so they can finish their thought
-      clearSilenceDebounce();
+
+      const cleanInterim = text.trim();
+      const unchanged = cleanInterim === interimBufferRef.current;
+      interimBufferRef.current = cleanInterim;
+      setInterimTranscript(cleanInterim);
+
+      if (!cleanInterim) return;
+
+      // Only reset timer when user actually adds/changes words so silence countdown isn't reset by duplicate events
+      if (!unchanged || silenceTimerRef.current === null) {
+        clearSilenceDebounce();
+        const interimCommitDelayMs = Math.max(850, responsePauseMsRef.current + 350);
+        silenceTimerRef.current = setTimeout(() => {
+          commitBufferedSpeech();
+        }, interimCommitDelayMs);
+      }
     },
-    [apiError, clearSilenceDebounce, updateSessionPhase]
+    [apiError, clearSilenceDebounce, commitBufferedSpeech, updateSessionPhase]
   );
 
-  // Handle Final Speech Chunk (waits user-configured responsePauseSeconds before sending)
+  // Handle Final Speech Chunk: subtracts browser's built-in isFinal silence lag so total pause matches user setting (no double-wait)
   const handleFinalSpeechChunk = useCallback(
     (chunk: string) => {
       if (isUserPausedRef.current) return;
@@ -823,6 +857,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
 
       const newFull = (speechBufferRef.current + ' ' + chunk).trim();
       speechBufferRef.current = newFull;
+      interimBufferRef.current = '';
       setBufferedUserSpeech(newFull);
       setLastUserSpeech(newFull);
       setInterimTranscript('');
@@ -834,19 +869,22 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       if (detected) {
         clearSilenceDebounce();
         speechBufferRef.current = '';
+        interimBufferRef.current = '';
         setBufferedUserSpeech('');
+        speechService.setMicInputMuted(true);
         handleVoiceCommand(detected.command);
         return;
       }
 
-      // User-configurable short pause so they can still add something
+      // Chrome already waited ~0.5-1.2s of silence before emitting isFinal -> keep remaining pause snappy
       clearSilenceDebounce();
       setIsWaitingToSend(true);
       setStatusMessage('Höre zu – sende gleich…');
 
+      const remainingPauseMs = Math.max(200, responsePauseMsRef.current - 450);
       silenceTimerRef.current = setTimeout(() => {
         commitBufferedSpeech();
-      }, responsePauseMsRef.current);
+      }, remainingPauseMs);
     },
     [clearSilenceDebounce, commitBufferedSpeech, handleVoiceCommand, updateSessionPhase]
   );
@@ -917,6 +955,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
 
   // Toggle Pause Mic / Manual Barge-In / Send immediately
   const handleTogglePause = () => {
+    speechService.unlockAudioContext();
     if (
       isAiSpeaking ||
       speechService.isSpeakingAudio() ||
@@ -927,7 +966,11 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       return;
     }
 
-    if (isWaitingToSend || speechBufferRef.current.trim().length > 0) {
+    if (
+      isWaitingToSend ||
+      speechBufferRef.current.trim().length > 0 ||
+      interimBufferRef.current.trim().length > 0
+    ) {
       commitBufferedSpeech();
       return;
     }

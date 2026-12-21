@@ -159,13 +159,13 @@ export const DEFAULT_MODEL_ROUTING: Readonly<ModelRoutingConfig> = {
   ttsPrimaryModel: GEMINI_CONFIG.tts.primaryModel,
   ttsFallbackModel: GEMINI_CONFIG.tts.fallbackModel,
   maxRetriesPerTurn: 1, // Free-Tier-friendly: 1 retry (Primary -> Fallback), max 2 requests/turn
-  baseBackoffMs: 500,   // Short backoff with jitter before fallback retry
+  baseBackoffMs: 200,   // Short backoff with jitter before fallback retry
   backoffMultiplier: 2,
-  maxBackoffMs: 1500,
-  jitterMs: 250,
-  chatAttemptTimeoutMs: 9000,
+  maxBackoffMs: 800,
+  jitterMs: 120,
+  chatAttemptTimeoutMs: 6500,
   evalAttemptTimeoutMs: 20000,
-  ttsAttemptTimeoutMs: 9000,
+  ttsAttemptTimeoutMs: 5500,
 };
 
 export function getModelRoutingConfig(): ModelRoutingConfig {
@@ -353,8 +353,10 @@ async function logAvailableModelsOn404(failedModel: string): Promise<void> {
   }
 }
 
+const modelsRequiringLowThinking = new Set<string>();
+
 function getThinkingLevelForModel(model: string): 'minimal' | 'low' {
-  return model === FALLBACK_MODEL_ID ? 'minimal' : 'low';
+  return modelsRequiringLowThinking.has(model) ? 'low' : 'minimal';
 }
 
 function extractStatusCode(err: any): number {
@@ -702,7 +704,7 @@ function buildCompactVoiceSystemPrompt(payload: ChatRequestPayload): string {
   return [
     `You are DriveEnglish, a hands-free English voice coach for a car driver (CEFR ${level}).`,
     `Topic: ${topicMap[topicMode] || topicMap.random}.`,
-    `Style: 2-3 short, spoken English sentences (max 45 words). Always reply directly to what the driver said and end with 1 easy open question.`,
+    `Style: 2 short, natural spoken English sentences (max 32 words). Reply directly to the driver and end with 1 easy open question.`,
     paceRule,
     correctionRule,
     translationRule,
@@ -723,8 +725,8 @@ function buildCompactVoiceInput(payload: ChatRequestPayload): string {
       : `Start an English conversation on "${topicLabel}" (${level}).`;
   }
 
-  // Keep only the most recent 10 turns to minimize latency and token count
-  const recent = messages.slice(-10);
+  // Keep only the most recent 6 turns to minimize latency and token count
+  const recent = messages.slice(-6);
   const transcript = recent
     .map((m) => `${m.role === 'user' ? 'Driver' : 'Coach'}: ${m.content}`)
     .join('\n');
@@ -821,22 +823,39 @@ export async function processChatStream(
 
       const fullText = await withAttemptTimeout(
         async (attemptSignal) => {
-          const stream = await ai.interactions.create(
-            {
-              model,
-              input,
-              system_instruction: systemInstruction,
-              generation_config: {
-                thinking_level: getThinkingLevelForModel(model),
+          const openStream = (thinkingLevel: 'minimal' | 'low') =>
+            ai.interactions.create(
+              {
+                model,
+                input,
+                system_instruction: systemInstruction,
+                generation_config: {
+                  thinking_level: thinkingLevel,
+                },
+                stream: true,
+                store: false,
               },
-              stream: true,
-              store: false,
-            },
-            {
-              signal: attemptSignal,
-              timeout: cfg.chatAttemptTimeoutMs,
+              {
+                signal: attemptSignal,
+                timeout: cfg.chatAttemptTimeoutMs,
+              }
+            );
+
+          let thinkingLevel = getThinkingLevelForModel(model);
+          let stream;
+          try {
+            stream = await openStream(thinkingLevel);
+          } catch (openErr: any) {
+            const openStatus = extractStatusCode(openErr);
+            const openMsg = String(openErr?.message || openErr || '');
+            if (openStatus === 400 && thinkingLevel === 'minimal' && /thinking/i.test(openMsg)) {
+              modelsRequiringLowThinking.add(model);
+              thinkingLevel = 'low';
+              stream = await openStream('low');
+            } else {
+              throw openErr;
             }
-          );
+          }
 
           for await (const event of stream) {
             if (attemptSignal.aborted) {
@@ -1236,6 +1255,156 @@ export async function synthesizeSpeech(
       }
 
       throw normalizeFinalError(err, attempts, endpointLabel, { ...errMeta, errorSource: 'google' });
+    }
+  }
+
+  throw normalizeFinalError(lastError, attempts, endpointLabel, {
+    errorSource: 'google',
+    requestUrl: extractUpstreamUrl(lastError),
+    httpMethod: 'POST',
+    rawErrorBody: extractRawResponseBody(lastError),
+  });
+}
+
+/**
+ * Streaming Gemini TTS via v1beta Interactions API (stream: true).
+ * Emits raw L16 PCM base64 chunks (24kHz, mono, 16-bit LE) as soon as the first bytes arrive.
+ */
+export async function synthesizeSpeechStream(
+  payload: SpeechRequestPayload,
+  onAudioChunk: (pcmBase64: string) => void,
+  signal?: AbortSignal
+): Promise<{ voice: string; modelUsed: string }> {
+  const endpointLabel = `${GEMINI_CONFIG.tts.apiMode} → ${GEMINI_CONFIG.tts.endpoint}`;
+  const cleanText = payload.text?.trim();
+  if (!cleanText) {
+    throw new GeminiServiceError('Kein Text für die Sprachausgabe vorhanden.', {
+      status: 400,
+      code: 'UNKNOWN',
+      retryable: false,
+      endpoint: endpointLabel,
+    });
+  }
+
+  const audioAi = getAudioAiClient();
+  const cfg = getModelRoutingConfig();
+  const voice: AllowedAiVoice = ALLOWED_AI_VOICES.includes(payload.voice as AllowedAiVoice)
+    ? (payload.voice as AllowedAiVoice)
+    : GEMINI_CONFIG.tts.defaultVoice;
+  const language = payload.language || 'en-US';
+  const rate = typeof payload.rate === 'number' ? payload.rate : 1.0;
+
+  const pace =
+    rate <= 0.8
+      ? 'slow, clear pace'
+      : rate <= 0.92 || payload.level === 'A2'
+      ? 'calm, clear pace'
+      : rate >= 1.15
+      ? 'lively, fluent pace'
+      : 'natural, clear pace';
+
+  const style = language.startsWith('de')
+    ? `Clear, friendly German coach, ${pace}.`
+    : `Warm, clear English coach, ${pace}.`;
+
+  const ttsPlan = Array.from(new Set([cfg.ttsPrimaryModel, cfg.ttsFallbackModel]));
+  const attempts: ModelAttemptDiagnostic[] = [];
+  let lastError: any = null;
+
+  for (let attemptIdx = 0; attemptIdx < ttsPlan.length; attemptIdx++) {
+    const model = ttsPlan[attemptIdx];
+    const role: 'Primary' | 'Fallback' = attemptIdx === 0 ? 'Primary' : 'Fallback';
+    let emittedAnyAudio = false;
+
+    const attemptAbort = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => attemptAbort.abort();
+    signal?.addEventListener('abort', onParentAbort, { once: true });
+
+    let firstByteTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      timedOut = true;
+      attemptAbort.abort();
+    }, 4500);
+
+    const clearTimer = () => {
+      if (firstByteTimer) {
+        clearTimeout(firstByteTimer);
+        firstByteTimer = null;
+      }
+    };
+
+    try {
+      const stream = await audioAi.interactions.create(
+        {
+          model,
+          input: [
+            {
+              type: 'text',
+              text: cleanText,
+              annotations: [{ type: 'speech_metadata', style }],
+            },
+          ],
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [{ language, voice }],
+          },
+          stream: true,
+          store: false,
+        },
+        {
+          signal: attemptAbort.signal,
+          timeout: 15000,
+        }
+      );
+
+      for await (const event of stream) {
+        if (attemptAbort.signal.aborted) break;
+        if (
+          event.event_type === 'step.delta' &&
+          event.delta?.type === 'audio' &&
+          typeof event.delta.data === 'string' &&
+          event.delta.data.length > 0
+        ) {
+          if (!emittedAnyAudio) {
+            clearTimer();
+            emittedAnyAudio = true;
+          }
+          onAudioChunk(event.delta.data);
+        }
+      }
+
+      clearTimer();
+
+      if (!emittedAnyAudio) {
+        throw new GeminiServiceError('Kein Audio-Stream vom Modell erhalten.', {
+          status: 503,
+          code: 'OVERLOADED',
+          retryable: true,
+          endpoint: endpointLabel,
+        });
+      }
+
+      return { voice, modelUsed: model };
+    } catch (err: any) {
+      clearTimer();
+      lastError = err;
+      if (signal?.aborted && !timedOut) {
+        throw new GeminiServiceError('Anfrage abgebrochen.', {
+          status: 499,
+          code: 'ABORTED',
+          retryable: false,
+          endpoint: endpointLabel,
+        });
+      }
+      const status = timedOut ? 504 : extractStatusCode(err);
+      const errorCode = timedOut ? 'TIMEOUT' : extractErrorCode(err, status);
+      attempts.push({ role, model, status, errorCode });
+      if (emittedAnyAudio || status === 404 || status === 400 || status === 401 || status === 403) {
+        break;
+      }
+    } finally {
+      clearTimer();
+      signal?.removeEventListener('abort', onParentAbort);
     }
   }
 

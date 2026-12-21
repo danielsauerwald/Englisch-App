@@ -1,6 +1,8 @@
 /**
  * Vercel Node.js Serverless Function: POST /api/tts
- * Synthesizes natural English/German WAV audio via Google's v1beta Interactions API.
+ * Synthesizes natural English/German audio via Google's v1beta Interactions API.
+ * Supports both ultra-low-latency streaming raw PCM (stream: true -> SSE audio chunks)
+ * and unary WAV JSON fallback (stream: false / omitted).
  */
 
 export const maxDuration = 30;
@@ -11,7 +13,8 @@ const GOOGLE_INTERACTIONS_URL =
   'https://generativelanguage.googleapis.com/v1beta/interactions';
 const ENDPOINT_LABEL = 'REST (Interactions API v1beta) → /api/tts';
 const ALLOWED_VOICES = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede'] as const;
-const ATTEMPT_TIMEOUT_MS = 9000;
+const FIRST_BYTE_TIMEOUT_MS = 4500;
+const UNARY_TIMEOUT_MS = 5500;
 
 interface SpeechRequestPayload {
   text?: string;
@@ -19,6 +22,7 @@ interface SpeechRequestPayload {
   language?: string;
   rate?: number;
   level?: string;
+  stream?: boolean;
 }
 
 function jsonResponse(body: unknown, status: number, extraHeaders?: Record<string, string>): Response {
@@ -30,6 +34,21 @@ function jsonResponse(body: unknown, status: number, extraHeaders?: Record<strin
       ...extraHeaders,
     },
   });
+}
+
+function buildStylePrompt(language: string, rate: number, level?: string): string {
+  const pace =
+    rate <= 0.8
+      ? 'slow, clear pace'
+      : rate <= 0.92 || level === 'A2'
+      ? 'calm, clear pace'
+      : rate >= 1.15
+      ? 'lively, fluent pace'
+      : 'natural, clear pace';
+
+  return language.startsWith('de')
+    ? `Clear, friendly German coach, ${pace}.`
+    : `Warm, clear English coach, ${pace}.`;
 }
 
 function extractAudioFromInteraction(data: any): { data: string; mimeType: string } | null {
@@ -52,6 +71,269 @@ function extractAudioFromInteraction(data: any): { data: string; mimeType: strin
     }
   }
   return null;
+}
+
+function handleStreamingTts(
+  request: Request,
+  apiKey: string,
+  cleanText: string,
+  voice: string,
+  language: string,
+  style: string
+): Response {
+  const encoder = new TextEncoder();
+  const plan = [TTS_MODEL_ID, TTS_FALLBACK_MODEL_ID];
+
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      let closed = false;
+
+      const sendEvent = (eventName: string, data: unknown) => {
+        if (closed) return;
+        try {
+          controller.enqueue(
+            encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`)
+          );
+        } catch {
+          closed = true;
+        }
+      };
+
+      const closeStream = () => {
+        if (closed) return;
+        closed = true;
+        try {
+          controller.close();
+        } catch {
+          // ignore
+        }
+      };
+
+      const attempts: Array<{ role: 'Primary' | 'Fallback'; model: string; status: number; errorCode: string }> = [];
+      let lastStatus = 503;
+      let lastBody = '';
+
+      try {
+        for (let i = 0; i < plan.length; i++) {
+          if (request.signal.aborted || closed) {
+            closeStream();
+            return;
+          }
+
+          const model = plan[i];
+          const role: 'Primary' | 'Fallback' = i === 0 ? 'Primary' : 'Fallback';
+          const attemptAbort = new AbortController();
+          let timedOut = false;
+          let emittedAnyAudio = false;
+          const startMs = Date.now();
+
+          const onClientAbort = () => attemptAbort.abort();
+          request.signal.addEventListener('abort', onClientAbort, { once: true });
+
+          // Strict first-byte timeout; cleared once first audio chunk arrives
+          let firstByteTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+            timedOut = true;
+            attemptAbort.abort();
+          }, FIRST_BYTE_TIMEOUT_MS);
+
+          const clearFirstByteTimer = () => {
+            if (firstByteTimer) {
+              clearTimeout(firstByteTimer);
+              firstByteTimer = null;
+            }
+          };
+
+          try {
+            const upstreamRes = await fetch(GOOGLE_INTERACTIONS_URL, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Accept: 'text/event-stream',
+                'x-goog-api-key': apiKey,
+                'User-Agent': 'aistudio-build',
+              },
+              body: JSON.stringify({
+                model,
+                input: [
+                  {
+                    type: 'text',
+                    text: cleanText,
+                    annotations: [{ type: 'speech_metadata', style }],
+                  },
+                ],
+                response_format: { type: 'audio' },
+                generation_config: {
+                  speech_config: [{ language, voice }],
+                },
+                stream: true,
+                store: false,
+              }),
+              signal: attemptAbort.signal,
+            });
+
+            if (!upstreamRes.ok) {
+              clearFirstByteTimer();
+              const errBody = await upstreamRes.text().catch(() => '');
+              lastStatus = upstreamRes.status;
+              lastBody = errBody;
+              attempts.push({
+                role,
+                model,
+                status: upstreamRes.status,
+                errorCode:
+                  upstreamRes.status === 429
+                    ? 'RESOURCE_EXHAUSTED'
+                    : upstreamRes.status === 404
+                    ? 'NOT_FOUND'
+                    : 'UPSTREAM_ERROR',
+              });
+              console.error('[Google Gemini TTS Stream Error] vercel /api/tts', {
+                status: upstreamRes.status,
+                model,
+                responseBody: errBody,
+              });
+              if (
+                upstreamRes.status === 404 ||
+                upstreamRes.status === 400 ||
+                upstreamRes.status === 401 ||
+                upstreamRes.status === 403
+              ) {
+                break;
+              }
+              continue;
+            }
+
+            if (!upstreamRes.body) {
+              clearFirstByteTimer();
+              attempts.push({ role, model, status: 503, errorCode: 'EMPTY_STREAM' });
+              continue;
+            }
+
+            const reader = upstreamRes.body.getReader();
+            const decoder = new TextDecoder('utf-8');
+            let sseBuffer = '';
+
+            const processBlock = (block: string) => {
+              const lines = block.split(/\r?\n/);
+              const dataLines: string[] = [];
+              for (const line of lines) {
+                if (line.startsWith('data:')) {
+                  dataLines.push(line.slice(5).trim());
+                }
+              }
+              if (dataLines.length === 0) return;
+              const dataStr = dataLines.join('\n');
+              if (dataStr === '[DONE]') return;
+              let parsed: any;
+              try {
+                parsed = JSON.parse(dataStr);
+              } catch {
+                return;
+              }
+
+              if (
+                parsed?.event_type === 'step.delta' &&
+                parsed?.delta?.type === 'audio' &&
+                typeof parsed?.delta?.data === 'string' &&
+                parsed.delta.data.length > 0
+              ) {
+                if (!emittedAnyAudio) {
+                  clearFirstByteTimer();
+                  emittedAnyAudio = true;
+                  console.info('[Vercel /api/tts stream] first audio chunk', {
+                    model,
+                    ttfaMs: Date.now() - startMs,
+                  });
+                }
+                sendEvent('audio', {
+                  pcmBase64: parsed.delta.data,
+                  sampleRate: 24000,
+                });
+              } else if (parsed?.event_type === 'error' || parsed?.error) {
+                const errText = JSON.stringify(parsed?.error || parsed);
+                throw Object.assign(new Error(errText), {
+                  status: parsed?.error?.code === 'not_found' ? 404 : 503,
+                  rawBody: errText,
+                });
+              }
+            };
+
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              sseBuffer += decoder.decode(value, { stream: true });
+              const blocks = sseBuffer.split(/\r?\n\r?\n/);
+              sseBuffer = blocks.pop() || '';
+              for (const block of blocks) {
+                if (block.trim()) processBlock(block);
+              }
+            }
+
+            if (sseBuffer.trim()) {
+              processBlock(sseBuffer);
+            }
+
+            clearFirstByteTimer();
+
+            if (!emittedAnyAudio) {
+              attempts.push({ role, model, status: 503, errorCode: 'EMPTY_AUDIO' });
+              continue;
+            }
+
+            sendEvent('done', { voice, modelUsed: model });
+            closeStream();
+            return;
+          } catch (err: any) {
+            clearFirstByteTimer();
+            if (request.signal.aborted && !timedOut) {
+              closeStream();
+              return;
+            }
+            lastStatus = timedOut ? 504 : typeof err?.status === 'number' ? err.status : 503;
+            lastBody = timedOut
+              ? `TTS first-byte timeout after ${FIRST_BYTE_TIMEOUT_MS}ms`
+              : String(err?.rawBody || err?.message || err);
+            attempts.push({
+              role,
+              model,
+              status: lastStatus,
+              errorCode: timedOut ? 'TIMEOUT' : 'UPSTREAM_ERROR',
+            });
+            if (emittedAnyAudio) {
+              break;
+            }
+          } finally {
+            clearFirstByteTimer();
+            request.signal.removeEventListener('abort', onClientAbort);
+          }
+        }
+
+        sendEvent('error', {
+          status: lastStatus,
+          code: lastStatus === 404 ? 'NOT_FOUND' : lastStatus === 504 ? 'TIMEOUT' : 'OVERLOADED',
+          message:
+            lastStatus === 404
+              ? `HTTP 404 (Google API): ${lastBody}`
+              : 'Sprachausgabe vorübergehend ausgelastet',
+          attempts,
+          endpoint: ENDPOINT_LABEL,
+        });
+      } finally {
+        closeStream();
+      }
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'X-DriveEnglish-Backend': 'vercel-node',
+    },
+  });
 }
 
 export async function POST(request: Request): Promise<Response> {
@@ -100,19 +382,12 @@ export async function POST(request: Request): Promise<Response> {
     : 'Kore';
   const language = payload.language || 'en-US';
   const rate = typeof payload.rate === 'number' ? payload.rate : 1.0;
+  const style = buildStylePrompt(language, rate, payload.level);
 
-  const paceDescriptor =
-    rate <= 0.8
-      ? 'slow, deliberate pace with clear pauses between sentences'
-      : rate <= 0.92 || payload.level === 'A2'
-      ? 'calm, unhurried pace with crisp articulation and brief pauses between sentences'
-      : rate >= 1.15
-      ? 'lively, fluent pace with clear pronunciation'
-      : 'natural, clear pace with crisp articulation and brief pauses between sentences';
-
-  const style = language.startsWith('de')
-    ? `Friendly, clear German voice coach speaking at a ${paceDescriptor}.`
-    : `Warm, natural English tutor for car hands-free practice speaking with clear pronunciation, crisp articulation, and ${paceDescriptor}.`;
+  // Ultra-low-latency streaming PCM mode
+  if (payload.stream) {
+    return handleStreamingTts(request, apiKey, cleanText, voice, language, style);
+  }
 
   const plan = [TTS_MODEL_ID, TTS_FALLBACK_MODEL_ID];
   const attempts: Array<{ role: 'Primary' | 'Fallback'; model: string; status: number; errorCode: string }> = [];
@@ -123,7 +398,7 @@ export async function POST(request: Request): Promise<Response> {
     const model = plan[i];
     const role: 'Primary' | 'Fallback' = i === 0 ? 'Primary' : 'Fallback';
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), ATTEMPT_TIMEOUT_MS);
+    const timer = setTimeout(() => ctrl.abort(), UNARY_TIMEOUT_MS);
 
     try {
       const res = await fetch(GOOGLE_INTERACTIONS_URL, {

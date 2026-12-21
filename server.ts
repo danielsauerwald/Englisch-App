@@ -9,6 +9,7 @@ import {
   processChatStream,
   processEvaluation,
   synthesizeSpeech,
+  synthesizeSpeechStream,
 } from './src/server/geminiService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -108,12 +109,47 @@ async function startServer() {
     }
   });
 
-  // Native Gemini TTS endpoint (natural voice output via v1beta Interactions API)
+  // Native Gemini TTS endpoint (supports both low-latency SSE PCM stream and unary WAV JSON)
   app.post('/api/tts', async (req, res) => {
     const controller = new AbortController();
+    let closed = false;
     res.on('close', () => {
-      if (!res.writableEnded) controller.abort();
+      if (!res.writableEnded) {
+        closed = true;
+        controller.abort();
+      }
     });
+
+    if (req.body?.stream) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      const sendEvent = (eventName: string, data: unknown) => {
+        if (closed || res.writableEnded) return;
+        res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+
+      try {
+        const meta = await synthesizeSpeechStream(
+          req.body,
+          (pcmBase64) => sendEvent('audio', { pcmBase64, sampleRate: 24000 }),
+          controller.signal
+        );
+        sendEvent('done', meta);
+      } catch (error: any) {
+        if (!closed && error?.code !== 'ABORTED') {
+          sendEvent('error', buildErrorPayload(error, 'REST (Interactions API v1beta) → /api/tts'));
+        }
+      } finally {
+        if (!res.writableEnded) {
+          res.end();
+        }
+      }
+      return;
+    }
 
     try {
       const result = await synthesizeSpeech(req.body, controller.signal);

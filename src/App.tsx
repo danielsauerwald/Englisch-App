@@ -22,6 +22,7 @@ import {
   geminiClientService,
   formatErrorDiagnostics,
 } from './services/geminiClientService.ts';
+import { speechService } from './services/speechService.ts';
 
 export default function App() {
   // Navigation
@@ -63,8 +64,9 @@ export default function App() {
     setStats(storageService.loadStats());
   };
 
-  // Start Car Drive
+  // Start Car Drive (unlock AudioContext synchronously inside user click for instant streaming TTS)
   const handleStartDrive = () => {
+    speechService.unlockAudioContext();
     setCurrentTab('car');
   };
 

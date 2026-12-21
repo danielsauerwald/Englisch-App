@@ -212,10 +212,11 @@ const DEFAULT_OVERLOAD_MESSAGE = 'Modell vorübergehend ausgelastet – erneut v
 /**
  * Hard client-side timeouts to guarantee UI never hangs on "Starting conversation..." or "Überlegt...".
  */
-const CLIENT_CONNECT_TIMEOUT_MS = 11000;
-const CLIENT_TOTAL_TURN_TIMEOUT_MS = 22000;
+const CLIENT_CONNECT_TIMEOUT_MS = 9000;
+const CLIENT_TOTAL_TURN_TIMEOUT_MS = 18000;
 const CLIENT_EVAL_TIMEOUT_MS = 26000;
-const CLIENT_TTS_TIMEOUT_MS = 11000;
+const CLIENT_TTS_TIMEOUT_MS = 6500;
+const CLIENT_TTS_FIRST_CHUNK_TIMEOUT_MS = 5000;
 
 function createLinkedController(
   externalSignal?: AbortSignal,
@@ -298,9 +299,12 @@ class EnglishStreamSentenceExtractor {
     while ((match = sentenceRegex.exec(unemitted)) !== null) {
       const candidate = match[0].trim();
       const endPos = match.index + match[0].length;
-      // Only flush a sentence before meta-section if followed by whitespace or meta marker
       const hasTrailingSpace = endPos < unemitted.length && /\s/.test(unemitted[endPos]);
-      if (candidate.length > 0 && (hasTrailingSpace || this.reachedMetaSection)) {
+      const isAbbreviation = /\b(mr|mrs|ms|dr|prof|st|vs|etc|e\.g|i\.e|u\.s)\.$/i.test(candidate);
+      // Flush Sentence 1 immediately upon punctuation (without waiting for the next word/space)
+      const isFastFirstSentence =
+        this.emittedUpTo === 0 && candidate.length >= 6 && !isAbbreviation;
+      if (candidate.length > 0 && (hasTrailingSpace || this.reachedMetaSection || isFastFirstSentence)) {
         completeSentences.push(candidate);
         lastMatchEnd = endPos;
       }
@@ -846,6 +850,174 @@ export const geminiClientService = {
         rawErrorBody: String(err?.message || err),
       });
     } finally {
+      guard.cleanup();
+    }
+  },
+
+  /**
+   * Streams raw 24kHz mono 16-bit LE PCM audio chunks from /api/tts (stream: true)
+   * so playback starts immediately upon the first ~150ms chunk instead of waiting for a full WAV.
+   */
+  async synthesizeSpeechStream(params: {
+    text: string;
+    voice: string;
+    language?: string;
+    rate?: number;
+    level?: CEFRLevel;
+    signal?: AbortSignal;
+    onAudioChunk: (pcmBase64: string, sampleRate: number) => void;
+  }): Promise<{ voice: string; modelUsed?: string; chunksReceived: number }> {
+    const { text, voice, language = 'en-US', rate = 1.0, level, signal, onAudioChunk } = params;
+    const guard = createLinkedController(signal, 16000);
+    let firstChunkTimedOut = false;
+    let chunksReceived = 0;
+
+    let firstChunkTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      if (chunksReceived === 0) {
+        firstChunkTimedOut = true;
+        guard.controller.abort();
+      }
+    }, CLIENT_TTS_FIRST_CHUNK_TIMEOUT_MS);
+
+    const clearFirstChunkTimer = () => {
+      if (firstChunkTimer) {
+        clearTimeout(firstChunkTimer);
+        firstChunkTimer = null;
+      }
+    };
+
+    const ttsEndpointPath = GEMINI_CONFIG.tts.endpoint;
+    const ttsEndpointLabel = `${GEMINI_CONFIG.tts.apiMode} → ${ttsEndpointPath}`;
+    const fullTtsEndpointUrl = resolveFullUrl(ttsEndpointPath);
+
+    try {
+      const response = await fetch(ttsEndpointPath, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify({ text, voice, language, rate, level, stream: true }),
+        signal: guard.controller.signal,
+      });
+
+      if (!response.ok) {
+        clearFirstChunkTimer();
+        throw await buildHttpError(response, ttsEndpointPath, ttsEndpointLabel, 'POST');
+      }
+
+      if (!response.body) {
+        clearFirstChunkTimer();
+        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true, {
+          endpoint: ttsEndpointLabel,
+          errorSource: 'server',
+          requestUrl: resolveFullUrl(ttsEndpointPath, response.url),
+          httpMethod: 'POST',
+        });
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let sseBuffer = '';
+      let modelUsed: string | undefined;
+      let streamError: GeminiClientError | null = null;
+
+      const handleBlock = (block: string) => {
+        const lines = block.split(/\r?\n/);
+        let eventName = 'message';
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+        }
+        if (dataLines.length === 0) return;
+        let parsed: any;
+        try {
+          parsed = JSON.parse(dataLines.join('\n'));
+        } catch {
+          return;
+        }
+
+        if (eventName === 'audio' && typeof parsed?.pcmBase64 === 'string' && parsed.pcmBase64) {
+          if (chunksReceived === 0) {
+            clearFirstChunkTimer();
+          }
+          chunksReceived += 1;
+          onAudioChunk(parsed.pcmBase64, typeof parsed.sampleRate === 'number' ? parsed.sampleRate : 24000);
+        } else if (eventName === 'done') {
+          modelUsed = parsed?.modelUsed;
+        } else if (eventName === 'error') {
+          streamError = new GeminiClientError(
+            parsed?.message || DEFAULT_OVERLOAD_MESSAGE,
+            (parsed?.code as ClientErrorCode) || 'OVERLOADED',
+            true,
+            {
+              status: parsed?.status || 503,
+              endpoint: ttsEndpointLabel,
+              errorSource: 'google',
+              requestUrl: fullTtsEndpointUrl,
+              httpMethod: 'POST',
+            }
+          );
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+        const blocks = sseBuffer.split(/\r?\n\r?\n/);
+        sseBuffer = blocks.pop() || '';
+        for (const block of blocks) {
+          if (block.trim()) handleBlock(block);
+        }
+      }
+
+      if (sseBuffer.trim()) {
+        handleBlock(sseBuffer);
+      }
+
+      clearFirstChunkTimer();
+
+      if (streamError && chunksReceived === 0) {
+        throw streamError;
+      }
+
+      if (chunksReceived === 0) {
+        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'OVERLOADED', true, {
+          status: 503,
+          endpoint: ttsEndpointLabel,
+          errorSource: 'server',
+          requestUrl: fullTtsEndpointUrl,
+          httpMethod: 'POST',
+        });
+      }
+
+      return { voice, modelUsed, chunksReceived };
+    } catch (err: any) {
+      clearFirstChunkTimer();
+      if (err instanceof GeminiClientError) throw err;
+      if (signal?.aborted) {
+        throw new GeminiClientError('Sprachausgabe abgebrochen.', 'ABORTED', false);
+      }
+      if (firstChunkTimedOut || guard.isTimedOut() || err?.name === 'AbortError') {
+        throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'TIMEOUT', true, {
+          status: 504,
+          endpoint: ttsEndpointLabel,
+          errorSource: 'client',
+          requestUrl: fullTtsEndpointUrl,
+          httpMethod: 'POST',
+        });
+      }
+      throw new GeminiClientError(DEFAULT_OVERLOAD_MESSAGE, 'NETWORK', true, {
+        endpoint: ttsEndpointLabel,
+        errorSource: 'client',
+        requestUrl: fullTtsEndpointUrl,
+        httpMethod: 'POST',
+        rawErrorBody: String(err?.message || err),
+      });
+    } finally {
+      clearFirstChunkTimer();
       guard.cleanup();
     }
   },

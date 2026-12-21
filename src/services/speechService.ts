@@ -86,14 +86,21 @@ class SpeechService {
   private bargeInSpeechStartAt: number | null = null;
   private ignoredResultIndexes: Set<number> = new Set();
 
-  // Native Gemini Audio Playback state & pipelined fast-start queue
+  // Native Gemini Audio Playback state & pipelined fast-start streaming PCM queue
   private activeAudio: HTMLAudioElement | null = null;
   private activeAudioUrl: string | null = null;
   private ttsAbortController: AbortController | null = null;
+  private audioCtx: AudioContext | null = null;
+  private activePcmSources: Set<AudioBufferSourceNode> = new Set();
+  private pcmEndResolvers: Set<() => void> = new Set();
+  private pcmNextStartTime: number = 0;
   private naturalQueueAbortControllers: Set<AbortController> = new Set();
   private naturalQueue: Array<{
     text: string;
-    fetchPromise: Promise<{ audioBase64: string; mimeType: string } | null>;
+    chunks: Array<{ pcmBase64: string; sampleRate: number }>;
+    done: boolean;
+    failed: boolean;
+    notify: (() => void) | null;
   }> = [];
   private naturalQueueOptions: NaturalSpeakOptions | null = null;
   private naturalQueueStreamEnded: boolean = false;
@@ -109,6 +116,69 @@ class SpeechService {
   private onStreamPlaybackStart?: () => void;
   private onStreamPlaybackEnd?: () => void;
   private hasNotifiedStreamStart: boolean = false;
+
+  /**
+   * Creates and resumes the shared Web Audio AudioContext (call inside user gesture for mobile autoplay).
+   */
+  public unlockAudioContext(): AudioContext | null {
+    if (typeof window === 'undefined') return null;
+    const AudioCtxClass =
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtxClass) return null;
+    if (!this.audioCtx || this.audioCtx.state === 'closed') {
+      try {
+        this.audioCtx = new AudioCtxClass();
+      } catch {
+        return null;
+      }
+    }
+    if (this.audioCtx.state === 'suspended') {
+      this.audioCtx.resume().catch(() => {});
+    }
+    return this.audioCtx;
+  }
+
+  private decodePcmBase64ToAudioBuffer(
+    ctx: AudioContext,
+    pcmBase64: string,
+    sampleRate = 24000
+  ): AudioBuffer | null {
+    try {
+      const binary = atob(pcmBase64);
+      const byteLength = binary.length - (binary.length % 2);
+      if (byteLength <= 0) return null;
+      const bytes = new Uint8Array(byteLength);
+      for (let i = 0; i < byteLength; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const sampleCount = byteLength / 2;
+      const buffer = ctx.createBuffer(1, sampleCount, sampleRate);
+      const channelData = buffer.getChannelData(0);
+      const view = new DataView(bytes.buffer);
+      for (let i = 0; i < sampleCount; i++) {
+        channelData[i] = view.getInt16(i * 2, true) / 32768;
+      }
+      return buffer;
+    } catch {
+      return null;
+    }
+  }
+
+  private stopAllPcmSources(): void {
+    this.activePcmSources.forEach((src) => {
+      try {
+        src.onended = null;
+        src.stop();
+        src.disconnect();
+      } catch {
+        // Ignore already stopped sources
+      }
+    });
+    this.activePcmSources.clear();
+    this.pcmEndResolvers.forEach((resolve) => resolve());
+    this.pcmEndResolvers.clear();
+    this.pcmNextStartTime = 0;
+  }
 
   public isSpeechRecognitionSupported(): boolean {
     return (
@@ -458,6 +528,7 @@ class SpeechService {
   }
 
   public isSpeakingAudio(): boolean {
+    const isPcmPlaying = this.activePcmSources.size > 0;
     const isNativePlaying = Boolean(
       this.activeAudio && !this.activeAudio.paused && !this.activeAudio.ended
     );
@@ -466,13 +537,21 @@ class SpeechService {
         typeof window !== 'undefined' &&
         window.speechSynthesis?.speaking
     );
-    return this.isSpeaking || isNativePlaying || isBrowserUtterancePlaying;
+    return this.isSpeaking || isPcmPlaying || isNativePlaying || isBrowserUtterancePlaying;
   }
 
   public setActivePlaybackRate(rate: number): void {
+    const clamped = Math.max(0.65, Math.min(1.35, rate));
     if (this.activeAudio) {
-      this.activeAudio.playbackRate = Math.max(0.65, Math.min(1.35, rate));
+      this.activeAudio.playbackRate = clamped;
     }
+    this.activePcmSources.forEach((src) => {
+      try {
+        src.playbackRate.value = clamped;
+      } catch {
+        // Ignore
+      }
+    });
   }
 
   public updateRecognitionCallbacks(callbacks: RecognitionCallbacks): void {
@@ -805,6 +884,7 @@ class SpeechService {
       }
     });
     this.naturalQueueAbortControllers.clear();
+    this.naturalQueue.forEach((item) => item.notify?.());
     this.naturalQueue = [];
     this.naturalQueueOptions = null;
     this.naturalQueueStreamEnded = false;
@@ -820,6 +900,7 @@ class SpeechService {
       this.bargeInGraceTimeout = null;
     }
 
+    this.stopAllPcmSources();
     this.cleanupActiveAudio();
 
     if (this.isSpeechSynthesisSupported()) {
@@ -1017,9 +1098,7 @@ class SpeechService {
   }
 
   /**
-   * Primary natural audio playback using Gemini native TTS (/api/tts, audio/wav).
-   * Soft-mutes incoming mic results while preparing/playing instead of tearing down SpeechRecognition,
-   * eliminating Android's repeated start/stop chime on every turn.
+   * Single-text natural audio playback using streaming Gemini TTS (zero wait for full WAV).
    */
   public async speakNatural(text: string, options: NaturalSpeakOptions = {}): Promise<void> {
     const trimmed = text.trim();
@@ -1029,106 +1108,28 @@ class SpeechService {
       return;
     }
 
-    this.cancelSpeech();
-    const mySessionId = this.streamSessionId;
-    this.isPreparingAudio = true;
-    this.currentSpokenText = trimmed;
-
-    const controller = new AbortController();
-    this.ttsAbortController = controller;
-    const rate = Math.max(0.6, Math.min(1.4, options.rate ?? 1.0));
-
-    try {
-      const tts = await geminiClientService.synthesizeSpeech({
-        text: trimmed,
-        voice: options.aiVoice || 'Kore',
-        language: options.lang || 'en-US',
-        rate,
-        level: options.level,
-        signal: controller.signal,
-      });
-
-      if (mySessionId !== this.streamSessionId || controller.signal.aborted) {
-        return;
-      }
-
-      const binary = atob(tts.audioBase64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-
-      const blob = new Blob([bytes], { type: tts.mimeType || 'audio/wav' });
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      (audio as any).preservesPitch = true;
-      audio.playbackRate = Math.max(0.7, Math.min(1.3, rate));
-
-      this.activeAudio = audio;
-      this.activeAudioUrl = url;
-      this.ttsAbortController = null;
-
-      await new Promise<void>((resolve) => {
-        let finished = false;
-        const finish = (isErr = false, err?: any) => {
-          if (finished) return;
-          finished = true;
-          if (this.activeAudio === audio) {
-            this.cleanupActiveAudio();
-          } else {
-            URL.revokeObjectURL(url);
-          }
-          if (mySessionId !== this.streamSessionId) {
-            resolve();
-            return;
-          }
-          this.markSpeechEnded(true);
-          if (isErr) {
-            options.onError?.(err);
-          } else {
-            options.onEnd?.();
-          }
+    await new Promise<void>((resolve) => {
+      const qId = this.beginNaturalQueue({
+        ...options,
+        onEnd: () => {
+          options.onEnd?.();
           resolve();
-        };
-
-        audio.onplay = () => {
-          if (mySessionId !== this.streamSessionId) return;
-          this.markSpeechStarted(trimmed, mySessionId);
-          options.onStart?.();
-        };
-
-        audio.onended = () => finish(false);
-        audio.onerror = (e) => finish(true, e);
-
-        audio.play().catch((playErr) => {
-          console.warn('Native audio play() blocked/failed:', playErr);
-          finish(true, playErr);
-        });
+        },
+        onError: (err) => {
+          options.onError?.(err);
+          resolve();
+        },
       });
-    } catch (err: any) {
-      if (
-        mySessionId !== this.streamSessionId ||
-        controller.signal.aborted ||
-        err?.code === 'ABORTED'
-      ) {
-        return;
-      }
-      console.warn(
-        'Gemini native TTS unavailable, using silent browser fallback:',
-        err?.status || err?.code
-      );
-      if (options.allowBrowserFallback !== false && this.isSpeechSynthesisSupported()) {
-        this.speak(trimmed, options);
-      } else {
-        this.markSpeechEnded(true);
-        options.onEnd?.();
-      }
-    }
+      this.enqueueNaturalChunk(qId, trimmed);
+      this.endNaturalQueue(qId);
+    });
   }
 
   /**
-   * Starts a pipelined natural TTS session so Sentence 1 begins synthesizing the instant it streams in
-   * and plays immediately while the rest of the reply prefetches in parallel.
+   * Starts a pipelined streaming natural TTS session:
+   * - Sentence 1 starts streaming raw 24kHz PCM the instant it arrives from chat SSE
+   * - The VERY FIRST ~150ms PCM chunk plays immediately via Web Audio AudioContext
+   * - Subsequent chunks and sentences schedule back-to-back with zero gap.
    */
   public beginNaturalQueue(options: NaturalSpeakOptions = {}): number {
     this.cancelSpeech();
@@ -1139,6 +1140,8 @@ class SpeechService {
     this.naturalQueueStreamEnded = false;
     this.isDrainingNaturalQueue = false;
     this.hasNotifiedNaturalQueueStart = false;
+    this.pcmNextStartTime = 0;
+    this.unlockAudioContext();
     return mySessionId;
   }
 
@@ -1152,27 +1155,57 @@ class SpeechService {
     const controller = new AbortController();
     this.naturalQueueAbortControllers.add(controller);
 
-    const fetchPromise = geminiClientService
-      .synthesizeSpeech({
+    const item: {
+      text: string;
+      chunks: Array<{ pcmBase64: string; sampleRate: number }>;
+      done: boolean;
+      failed: boolean;
+      notify: (() => void) | null;
+    } = {
+      text: trimmed,
+      chunks: [],
+      done: false,
+      failed: false,
+      notify: null,
+    };
+
+    const wake = () => {
+      const fn = item.notify;
+      item.notify = null;
+      fn?.();
+    };
+
+    geminiClientService
+      .synthesizeSpeechStream({
         text: trimmed,
         voice: options.aiVoice || 'Kore',
         language: options.lang || 'en-US',
         rate,
         level: options.level,
         signal: controller.signal,
+        onAudioChunk: (pcmBase64, sampleRate) => {
+          if (sessionId !== this.streamSessionId || controller.signal.aborted) return;
+          item.chunks.push({ pcmBase64, sampleRate });
+          wake();
+        },
       })
-      .then((res) => ({ audioBase64: res.audioBase64, mimeType: res.mimeType }))
+      .then(() => {
+        item.done = true;
+        wake();
+      })
       .catch((err) => {
         if (!controller.signal.aborted && err?.code !== 'ABORTED') {
-          console.warn('Pipelined TTS chunk fallback:', err?.status || err?.code);
+          console.warn('Streaming TTS chunk fallback:', err?.status || err?.code);
         }
-        return null;
+        item.failed = true;
+        item.done = true;
+        wake();
       })
       .finally(() => {
         this.naturalQueueAbortControllers.delete(controller);
       });
 
-    this.naturalQueue.push({ text: trimmed, fetchPromise });
+    this.naturalQueue.push(item);
     void this.drainNaturalQueue(sessionId);
   }
 
@@ -1187,96 +1220,147 @@ class SpeechService {
     }
   }
 
+  private async playBrowserFallbackText(
+    sessionId: number,
+    text: string,
+    options: NaturalSpeakOptions,
+    rate: number
+  ): Promise<void> {
+    if (options.allowBrowserFallback === false || !this.isSpeechSynthesisSupported()) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      const utterance = new SpeechSynthesisUtterance(text);
+      this.currentUtterance = utterance;
+      utterance.rate = Math.max(0.6, Math.min(1.4, rate));
+      utterance.pitch = 1.0;
+      utterance.lang = options.lang || 'en-US';
+      const voice = this.pickVoice(options.voiceURI, utterance.lang);
+      if (voice) utterance.voice = voice;
+
+      utterance.onstart = () => {
+        if (sessionId !== this.streamSessionId) return;
+        if (!this.hasNotifiedNaturalQueueStart) {
+          this.hasNotifiedNaturalQueueStart = true;
+          this.markSpeechStarted(text, sessionId);
+          options.onStart?.();
+        } else {
+          this.currentSpokenText = `${this.currentSpokenText} ${text}`.trim();
+        }
+      };
+      utterance.onend = () => {
+        this.currentUtterance = null;
+        resolve();
+      };
+      utterance.onerror = () => {
+        this.currentUtterance = null;
+        resolve();
+      };
+      window.speechSynthesis.speak(utterance);
+    });
+  }
+
   private async drainNaturalQueue(sessionId: number): Promise<void> {
     if (this.isDrainingNaturalQueue || sessionId !== this.streamSessionId) return;
     this.isDrainingNaturalQueue = true;
 
     const options = this.naturalQueueOptions || {};
-    const rate = Math.max(0.6, Math.min(1.4, options.rate ?? 1.0));
+    const rate = Math.max(0.7, Math.min(1.3, options.rate ?? 1.0));
 
     try {
       while (sessionId === this.streamSessionId && this.naturalQueue.length > 0) {
         const item = this.naturalQueue.shift()!;
-        const tts = await item.fetchPromise;
-        if (sessionId !== this.streamSessionId) return;
+        const ctx = this.unlockAudioContext();
+        let scheduledAnyChunk = false;
+        let lastSourceEndedPromise: Promise<void> | null = null;
 
-        if (tts?.audioBase64) {
-          const binary = atob(tts.audioBase64);
-          const bytes = new Uint8Array(binary.length);
-          for (let i = 0; i < binary.length; i++) {
-            bytes[i] = binary.charCodeAt(i);
+        if (ctx) {
+          if (ctx.state === 'suspended') {
+            try {
+              await ctx.resume();
+            } catch {
+              // ignore; will fall back if still suspended
+            }
           }
 
-          const blob = new Blob([bytes], { type: tts.mimeType || 'audio/wav' });
-          const url = URL.createObjectURL(blob);
-          const audio = new Audio(url);
-          (audio as any).preservesPitch = true;
-          audio.playbackRate = Math.max(0.7, Math.min(1.3, rate));
+          if (ctx.state === 'running') {
+            while (sessionId === this.streamSessionId) {
+              while (item.chunks.length > 0 && sessionId === this.streamSessionId) {
+                const chunk = item.chunks.shift()!;
+                const audioBuffer = this.decodePcmBase64ToAudioBuffer(
+                  ctx,
+                  chunk.pcmBase64,
+                  chunk.sampleRate
+                );
+                if (!audioBuffer) continue;
 
-          this.activeAudio = audio;
-          this.activeAudioUrl = url;
+                const source = ctx.createBufferSource();
+                source.buffer = audioBuffer;
+                source.playbackRate.value = rate;
+                source.connect(ctx.destination);
 
-          await new Promise<void>((resolve) => {
-            let done = false;
-            const settle = () => {
-              if (done) return;
-              done = true;
-              if (this.activeAudio === audio) {
-                this.cleanupActiveAudio();
-              } else {
-                URL.revokeObjectURL(url);
+                const now = ctx.currentTime;
+                const startAt = Math.max(now + 0.015, this.pcmNextStartTime);
+                const scaledDuration = audioBuffer.duration / rate;
+                this.pcmNextStartTime = startAt + scaledDuration;
+
+                this.activePcmSources.add(source);
+                lastSourceEndedPromise = new Promise<void>((resolve) => {
+                  const finishSource = () => {
+                    this.pcmEndResolvers.delete(finishSource);
+                    this.activePcmSources.delete(source);
+                    try {
+                      source.disconnect();
+                    } catch {
+                      // ignore
+                    }
+                    resolve();
+                  };
+                  this.pcmEndResolvers.add(finishSource);
+                  source.onended = finishSource;
+                });
+
+                source.start(startAt);
+
+                if (!scheduledAnyChunk) {
+                  scheduledAnyChunk = true;
+                  if (!this.hasNotifiedNaturalQueueStart) {
+                    this.hasNotifiedNaturalQueueStart = true;
+                    this.markSpeechStarted(item.text, sessionId);
+                    options.onStart?.();
+                  } else {
+                    this.currentSpokenText = `${this.currentSpokenText} ${item.text}`.trim();
+                  }
+                }
               }
-              resolve();
-            };
 
-            audio.onplay = () => {
-              if (sessionId !== this.streamSessionId) return;
-              if (!this.hasNotifiedNaturalQueueStart) {
-                this.hasNotifiedNaturalQueueStart = true;
-                this.markSpeechStarted(item.text, sessionId);
-                options.onStart?.();
-              } else {
-                this.currentSpokenText = `${this.currentSpokenText} ${item.text}`.trim();
-              }
-            };
+              if (item.done) break;
 
-            audio.onended = settle;
-            audio.onerror = settle;
-            audio.play().catch((playErr) => {
-              console.warn('Pipelined audio play() blocked/failed:', playErr);
-              settle();
-            });
-          });
-        } else if (options.allowBrowserFallback !== false && this.isSpeechSynthesisSupported()) {
-          await new Promise<void>((resolve) => {
-            const utterance = new SpeechSynthesisUtterance(item.text);
-            this.currentUtterance = utterance;
-            utterance.rate = Math.max(0.6, Math.min(1.4, rate));
-            utterance.pitch = 1.0;
-            utterance.lang = options.lang || 'en-US';
-            const voice = this.pickVoice(options.voiceURI, utterance.lang);
-            if (voice) utterance.voice = voice;
+              await new Promise<void>((resolve) => {
+                item.notify = resolve;
+              });
+            }
+          }
+        }
 
-            utterance.onstart = () => {
-              if (sessionId !== this.streamSessionId) return;
-              if (!this.hasNotifiedNaturalQueueStart) {
-                this.hasNotifiedNaturalQueueStart = true;
-                this.markSpeechStarted(item.text, sessionId);
-                options.onStart?.();
-              } else {
-                this.currentSpokenText = `${this.currentSpokenText} ${item.text}`.trim();
-              }
-            };
-            utterance.onend = () => {
-              this.currentUtterance = null;
-              resolve();
-            };
-            utterance.onerror = () => {
-              this.currentUtterance = null;
-              resolve();
-            };
-            window.speechSynthesis.speak(utterance);
-          });
+        if (sessionId !== this.streamSessionId) return;
+
+        if (scheduledAnyChunk) {
+          // If no more sentences are waiting in queue, wait for the final scheduled PCM buffer to finish playing
+          if (this.naturalQueue.length === 0 && lastSourceEndedPromise) {
+            await lastSourceEndedPromise;
+          }
+        } else {
+          // Streaming PCM unavailable or failed -> instant browser speech fallback (no silent stall)
+          await this.playBrowserFallbackText(sessionId, item.text, options, rate);
+        }
+      }
+
+      // Ensure all scheduled PCM buffers finish before re-opening mic
+      if (sessionId === this.streamSessionId && this.activePcmSources.size > 0 && this.audioCtx) {
+        const remainingSec = Math.max(0, this.pcmNextStartTime - this.audioCtx.currentTime);
+        if (remainingSec > 0.02) {
+          await new Promise<void>((resolve) => setTimeout(resolve, Math.ceil(remainingSec * 1000) + 40));
         }
       }
     } finally {

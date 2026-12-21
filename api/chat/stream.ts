@@ -16,11 +16,14 @@ const GOOGLE_MODELS_URL =
 
 const ENDPOINT_LABEL = 'REST (Interactions API) → /api/chat/stream';
 const MAX_RETRIES_PER_TURN = 1;
-const BASE_BACKOFF_MS = 500;
+const BASE_BACKOFF_MS = 200;
 const BACKOFF_MULTIPLIER = 2;
-const MAX_BACKOFF_MS = 1500;
-const JITTER_MS = 250;
-const ATTEMPT_TIMEOUT_MS = 9000;
+const MAX_BACKOFF_MS = 800;
+const JITTER_MS = 120;
+const ATTEMPT_TIMEOUT_MS = 6500;
+
+// Module-scoped cache in case a model ever rejects thinking_level: "minimal" with HTTP 400
+const modelsRequiringLowThinking = new Set<string>();
 
 interface ChatRequestPayload {
   messages?: Array<{ role: 'user' | 'assistant'; content: string }>;
@@ -53,7 +56,7 @@ function jsonResponse(body: unknown, status: number, extraHeaders?: Record<strin
 }
 
 function getThinkingLevelForModel(model: string): 'minimal' | 'low' {
-  return model === FALLBACK_MODEL_ID ? 'minimal' : 'low';
+  return modelsRequiringLowThinking.has(model) ? 'low' : 'minimal';
 }
 
 function sanitizeUrl(url: string): string {
@@ -224,7 +227,7 @@ function buildCompactVoiceSystemPrompt(payload: ChatRequestPayload): string {
   return [
     `You are DriveEnglish, a hands-free English voice coach for a car driver (CEFR ${level}).`,
     `Topic: ${topicMap[topicMode] || topicMap.random}.`,
-    `Style: 2-3 short, spoken English sentences (max 45 words). Always reply directly to what the driver said and end with 1 easy open question.`,
+    `Style: 2 short, natural spoken English sentences (max 32 words). Reply directly to the driver and end with 1 easy open question.`,
     paceRule,
     correctionRule,
     translationRule,
@@ -249,7 +252,7 @@ function buildCompactVoiceInput(payload: ChatRequestPayload): string {
       : `Start an English conversation on "${topicLabel}" (${level}).`;
   }
 
-  const recent = messages.slice(-10);
+  const recent = messages.slice(-6);
   const transcript = recent
     .map((m) => `${m.role === 'user' ? 'Driver' : 'Coach'}: ${m.content}`)
     .join('\n');
@@ -443,26 +446,50 @@ export async function POST(request: Request): Promise<Response> {
           }, ATTEMPT_TIMEOUT_MS);
 
           try {
-            const upstreamRes = await fetch(GOOGLE_INTERACTIONS_URL, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Accept: 'text/event-stream',
-                'x-goog-api-key': apiKey,
-                'User-Agent': 'aistudio-build',
-              },
-              body: JSON.stringify({
-                model,
-                input,
-                system_instruction: systemInstruction,
-                generation_config: {
-                  thinking_level: getThinkingLevelForModel(model),
+            const attemptStartMs = Date.now();
+            let thinkingLevel = getThinkingLevelForModel(model);
+
+            const executeUpstreamFetch = (levelToUse: 'minimal' | 'low') =>
+              fetch(GOOGLE_INTERACTIONS_URL, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Accept: 'text/event-stream',
+                  'x-goog-api-key': apiKey,
+                  'User-Agent': 'aistudio-build',
                 },
-                stream: true,
-                store: false,
-              }),
-              signal: attemptAbort.signal,
-            });
+                body: JSON.stringify({
+                  model,
+                  input,
+                  system_instruction: systemInstruction,
+                  generation_config: {
+                    thinking_level: levelToUse,
+                  },
+                  stream: true,
+                  store: false,
+                }),
+                signal: attemptAbort.signal,
+              });
+
+            let upstreamRes = await executeUpstreamFetch(thinkingLevel);
+
+            // Auto-fallback if a model ever rejects thinking_level: "minimal" with HTTP 400
+            if (!upstreamRes.ok && upstreamRes.status === 400 && thinkingLevel === 'minimal') {
+              const probeBody = await upstreamRes.text().catch(() => '');
+              if (/thinking/i.test(probeBody)) {
+                console.warn(
+                  `[Vercel /api/chat/stream] ${model} rejected thinking_level "minimal", switching to "low"`
+                );
+                modelsRequiringLowThinking.add(model);
+                thinkingLevel = 'low';
+                upstreamRes = await executeUpstreamFetch('low');
+              } else {
+                upstreamRes = new Response(probeBody, {
+                  status: 400,
+                  headers: upstreamRes.headers,
+                });
+              }
+            }
 
             if (!upstreamRes.ok) {
               const rawErrBody = await upstreamRes.text().catch(() => '');
@@ -480,6 +507,7 @@ export async function POST(request: Request): Promise<Response> {
                 status,
                 errorCode,
                 model,
+                thinkingLevel,
                 responseBody: rawErrBody,
               });
 
@@ -547,6 +575,7 @@ export async function POST(request: Request): Promise<Response> {
             const reader = upstreamRes.body.getReader();
             const decoder = new TextDecoder('utf-8');
             let sseBuffer = '';
+            let firstTokenAtMs: number | null = null;
 
             const processBlock = (block: string) => {
               const lines = block.split(/\r?\n/);
@@ -572,6 +601,9 @@ export async function POST(request: Request): Promise<Response> {
                 typeof parsed?.delta?.text === 'string' &&
                 parsed.delta.text.length > 0
               ) {
+                if (!emittedAnyToken) {
+                  firstTokenAtMs = Date.now() - attemptStartMs;
+                }
                 emittedAnyToken = true;
                 accumulated += parsed.delta.text;
                 sendEvent('delta', { text: parsed.delta.text });
@@ -607,6 +639,13 @@ export async function POST(request: Request): Promise<Response> {
                 rawBody: 'Empty stream response from model',
               });
             }
+
+            console.info('[Vercel /api/chat/stream] timing', {
+              model,
+              thinkingLevel,
+              ttftMs: firstTokenAtMs,
+              totalMs: Date.now() - attemptStartMs,
+            });
 
             const parsed = parseStructuredVoiceOutput(accumulated);
             sendEvent('done', {
