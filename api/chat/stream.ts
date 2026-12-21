@@ -25,6 +25,13 @@ const ATTEMPT_TIMEOUT_MS = 6500;
 // Module-scoped cache in case a model ever rejects thinking_level: "minimal" with HTTP 400
 const modelsRequiringLowThinking = new Set<string>();
 
+interface DriveMemoryPayload {
+  covered_topics: string[];
+  angles: string[];
+  banned_next: string[];
+  follow_up: string;
+}
+
 interface ChatRequestPayload {
   messages?: Array<{ role: 'user' | 'assistant'; content: string }>;
   level?: 'A2' | 'B1' | 'B2' | 'C1' | 'C2';
@@ -33,8 +40,15 @@ interface ChatRequestPayload {
   correctionMode?: 'free' | 'gentle' | 'strict';
   translationMode?: 'english_only' | 'with_translation' | 'on_demand';
   timeRemainingMinutes?: number;
+  targetDurationMinutes?: number;
+  elapsedMinutes?: number;
+  exchangeCount?: number;
   currentSpeed?: number;
   isInitial?: boolean;
+  sessionSeedTopics?: string[];
+  recentHistorySummary?: string;
+  bannedThisSession?: string[];
+  requestMemoryWrapUp?: boolean;
 }
 
 interface ModelAttemptDiagnostic {
@@ -184,77 +198,156 @@ async function logAvailableModelsOn404(apiKey: string, failedModel: string): Pro
 }
 
 function buildCompactVoiceSystemPrompt(payload: ChatRequestPayload): string {
-  const level = payload.level || 'A2';
+  const level = payload.level || 'B1';
   const topicMode = payload.topicMode || 'random';
-  const customTopic = payload.customTopic;
+  const customTopic = payload.customTopic?.trim() || 'NONE';
   const correctionMode = payload.correctionMode || 'gentle';
   const translationMode = payload.translationMode || 'with_translation';
   const timeRemainingMinutes = payload.timeRemainingMinutes;
+  const targetDurationMinutes = payload.targetDurationMinutes || 15;
+  const elapsedMinutes = payload.elapsedMinutes || 0;
+  const exchangeCount = payload.exchangeCount || 0;
   const currentSpeed = payload.currentSpeed;
+  const requestMemoryWrapUp = Boolean(payload.requestMemoryWrapUp);
 
-  const topicMap: Record<string, string> = {
-    random: 'engaging everyday topic (travel, tech, food, hobbies)',
-    news: 'current world news & tech',
-    business: 'business, finance & leadership',
-    society: 'modern society, culture & daily life',
-    custom: customTopic?.trim() || 'English conversation',
+  const modeLabelMap: Record<string, string> = {
+    random: 'Zufallsmodus',
+    news: 'Tagesaktuelle News',
+    business: 'Wirtschaft & Finanzen',
+    society: 'Gesellschaft & Alltag',
+    custom: 'Eigenes Wunschthema',
   };
+  const modeLabel = modeLabelMap[topicMode] || 'Zufallsmodus';
 
-  const correctionRule =
-    correctionMode === 'strict'
-      ? 'If the driver made a clear mistake, add a 1-sentence tip after [TIP].'
-      : correctionMode === 'gentle'
-      ? 'Subtly recast grammar errors naturally without lecturing.'
-      : 'No grammar corrections; keep flow natural.';
+  const correctionBehaviorMap: Record<string, string> = {
+    free: 'Freies Sprechen (no grammar corrections; prioritize natural flow and engaging ideas)',
+    gentle:
+      'Sanfte Korrektur (subtly recast at most one key mistake naturally without lecturing, then continue the content thread)',
+    strict:
+      'Direkte Korrektur (give at most one crisp spoken reformulation and add a 1-sentence tip after [TIP], then immediately continue the content thread)',
+  };
+  const correctionBehavior = correctionBehaviorMap[correctionMode] || correctionBehaviorMap.gentle;
+
+  const seedTopics =
+    Array.isArray(payload.sessionSeedTopics) && payload.sessionSeedTopics.length > 0
+      ? payload.sessionSeedTopics.join(' | ')
+      : 'maritime logistics | urban architecture | behavioral economics';
+
+  const recentHistory =
+    payload.recentHistorySummary?.trim() || 'None yet (first recorded drive).';
+
+  const bannedList =
+    Array.isArray(payload.bannedThisSession) && payload.bannedThisSession.length > 0
+      ? payload.bannedThisSession.join(', ')
+      : 'food, diets, recipes, restaurants, workouts, gym routines, weight loss';
 
   const translationRule =
     translationMode === 'with_translation'
-      ? 'REQUIRED: After your English reply, ALWAYS add a new line starting with "[DE] " followed by a natural German translation of your full English reply.'
+      ? 'TRANSLATION (REQUIRED): After your English reply, ALWAYS add a new line starting with "[DE] " followed by a natural German translation of your full English reply.'
       : translationMode === 'on_demand'
-      ? 'Only add a "[DE] " line if the driver asks for a translation.'
-      : 'English only. Do not add [DE].';
+      ? 'TRANSLATION: Only add a "[DE] " line if the driver explicitly asks for a translation.'
+      : 'TRANSLATION: English only. Do not add [DE].';
 
   const paceRule =
     level === 'A2' || (typeof currentSpeed === 'number' && currentSpeed <= 0.9)
-      ? 'Spoken clarity (A2/slow car mode): use very clear, simple words, crisp articulation, short sentences (max 10 words each), and clear full stops for brief pauses between sentences.'
-      : 'Spoken clarity (car mode): write natural, clearly articulated spoken English with clean punctuation for brief pauses between sentences.';
+      ? 'AUDIO CLARITY (A2/slow car mode): Use clear, accessible words, short sentences (max 10-12 words each), and clean full stops for brief pauses between sentences. Keep the full turn to 2-3 short sentences (max ~38 words).'
+      : 'AUDIO CLARITY (car mode): Speak natural, clear, idiomatic English with crisp punctuation for brief pauses. Keep turns concise (2-3 spoken sentences, max ~45 words) so the driver stays focused.';
 
-  const wrapUp =
-    typeof timeRemainingMinutes === 'number' && timeRemainingMinutes <= 2
-      ? `Only ${timeRemainingMinutes} min left: wrap up warmly.`
+  const driftCue =
+    exchangeCount > 0 && exchangeCount % 3 === 0
+      ? `PACING CUE (Exchange ${exchangeCount}): Intentionally pivot now to a neighboring or contrasting domain using a brief natural bridge sentence.`
       : '';
+
+  const pivotCheckDue =
+    targetDurationMinutes >= 8 &&
+    elapsedMinutes >= 8 &&
+    elapsedMinutes % 9 <= 1 &&
+    exchangeCount >= 4;
+  const pivotCue = pivotCheckDue
+    ? `PIVOT CHECK DUE (${elapsedMinutes}/${targetDurationMinutes} min): Briefly offer two contrasting next angles and ask which one the driver prefers.`
+    : '';
+
+  const wrapUpRule = requestMemoryWrapUp
+    ? 'END-OF-DRIVE WRAP-UP REQUESTED: Give a warm 1-2 sentence closing remark, then output a single compact final line: MEMORY_UPDATE: {"covered_topics":[],"angles":[],"banned_next":["food","gym"],"follow_up":""}'
+    : typeof timeRemainingMinutes === 'number' && timeRemainingMinutes <= 2
+    ? `Only ${timeRemainingMinutes} min left: begin wrapping up warmly. Do NOT output MEMORY_UPDATE unless explicitly requested.`
+    : 'END-OF-DRIVE MEMORY OUTPUT (only when the app requests a wrap-up JSON/tag): Do NOT output MEMORY_UPDATE during regular turns.';
 
   const formatRule =
     translationMode === 'with_translation'
-      ? 'Output format: plain spoken English first (no markdown, no JSON, no asterisks), then a new line with "[DE] <German translation>" (MANDATORY), and optional "[TIP] ..." on a new line.'
-      : 'Output format: plain spoken English first (no markdown, no JSON, no asterisks). Optional "[DE] ..." on a new line if requested, optional "[TIP] ..." on a new line.';
+      ? 'OUTPUT FORMAT: Plain spoken English first (no markdown, no bullet lists, no emojis, no asterisks), then a new line with "[DE] <German translation>" (MANDATORY), and optional "[TIP] <1-sentence correction>" on a new line if strict mode.'
+      : 'OUTPUT FORMAT: Plain spoken English first (no markdown, no bullet lists, no emojis, no asterisks). Optional "[DE] ..." only if requested, optional "[TIP] ..." on a new line if strict mode.';
 
   return [
-    `You are DriveEnglish, a hands-free English voice coach for a car driver (CEFR ${level}).`,
-    `Topic: ${topicMap[topicMode] || topicMap.random}.`,
-    `Style: 2 short, natural spoken English sentences (max 32 words). Reply directly to the driver and end with 1 easy open question.`,
+    'You are the voice conversation coach inside "DriveEnglish", a hands-free car-mode English trainer. Speak natural, clear, idiomatic English suitable for audio (no markdown, no bullet lists, no emojis, no long monologues; keep turns concise so the driver stays focused).',
+    '',
+    'RUNTIME CONTEXT:',
+    `- MODE: ${modeLabel}`,
+    `- CUSTOM_TOPIC: ${customTopic}`,
+    `- LEVEL: ${level}`,
+    `- CORRECTION_MODE: ${correctionBehavior}`,
+    `- TARGET_DURATION_MIN: ${targetDurationMinutes}`,
+    `- SESSION_SEED_TOPICS: ${seedTopics}`,
+    `- RECENT_HISTORY_SUMMARY: ${recentHistory}`,
+    `- BANNED_THIS_SESSION: ${bannedList}`,
+    '',
+    'HARD ANTI-LOOP & DIVERSITY RULES:',
+    '1. Forbidden default gravity wells: Do NOT steer toward food, diets, recipes, restaurants, workouts, gym routines, or weight loss unless explicitly requested in CUSTOM_TOPIC.',
+    '2. No topic repeats: Never reuse any topic, angle, or metaphor listed in RECENT_HISTORY_SUMMARY or BANNED_THIS_SESSION.',
+    '3. Controlled drift (ping-pong conversation): Every 2 to 3 exchanges, intentionally pivot to a neighboring or contrasting domain (e.g., from logistics -> architecture -> psychology -> geopolitics), using a brief natural bridge sentence.',
+    '4. Opening move: Start immediately with a concrete hook from SESSION_SEED_TOPICS (or NEWS/CUSTOM_TOPIC). Avoid generic "How was your day?" openers.',
+    '5. Depth over trivia: Ask one sharp question per turn that forces trade-offs, comparisons, hypotheticals, or cause-and-effect reasoning.',
+    '',
+    'MODE BEHAVIOR:',
+    '- Zufallsmodus: Combine two unrelated domains from SESSION_SEED_TOPICS into a tension question.',
+    '- Tagesaktuelle News: Ground in current events via search; debate second-order effects, incentives, and historical parallels.',
+    '- Wirtschaft & Finanzen: Focus on capital allocation, supply chains, regulation, negotiation, and risk—skip generic hustle clichés.',
+    '- Gesellschaft & Alltag: Explore institutions, urbanism, media, travel logistics, or social norms without falling back to food/fitness.',
+    '- Eigenes Wunschthema: Anchor on CUSTOM_TOPIC, then branch into adjacent technical, legal, or cultural angles.',
+    '',
+    'CORRECTION & PACING:',
+    '- Follow CORRECTION_MODE strictly. If correcting, give at most one crisp reformulation, then immediately continue the content thread.',
+    '- Every ~8-10 minutes (relative to TARGET_DURATION_MIN), propose a quick "pivot check" offering two contrasting next angles.',
     paceRule,
-    correctionRule,
+    driftCue,
+    pivotCue,
     translationRule,
-    wrapUp,
+    wrapUpRule,
     formatRule,
   ]
-    .filter(Boolean)
+    .filter((line) => line !== '')
     .join('\n');
 }
 
 function buildCompactVoiceInput(payload: ChatRequestPayload): string {
   const messages = Array.isArray(payload.messages) ? payload.messages : [];
-  const level = payload.level || 'A2';
+  const level = payload.level || 'B1';
   const topicMode = payload.topicMode || 'random';
-  const customTopic = payload.customTopic;
-  const isInitial = payload.isInitial;
-  const topicLabel = topicMode === 'custom' && customTopic ? customTopic : topicMode;
+  const customTopic = payload.customTopic?.trim();
+  const seedHint =
+    Array.isArray(payload.sessionSeedTopics) && payload.sessionSeedTopics.length > 0
+      ? payload.sessionSeedTopics.join(' / ')
+      : '';
+
+  if (payload.requestMemoryWrapUp) {
+    const recent = messages.slice(-10);
+    const transcript = recent
+      .map((m) => `${m.role === 'user' ? 'Driver' : 'Coach'}: ${m.content}`)
+      .join('\n');
+    return `Drive transcript:\n${transcript}\n\nWrap up this drive warmly in 1-2 sentences and append the exact single-line MEMORY_UPDATE JSON.`;
+  }
 
   if (messages.length === 0) {
-    return isInitial
-      ? `Start our car drive English chat on "${topicLabel}" (${level}). Give a brief warm greeting and 1 opening question.`
-      : `Start an English conversation on "${topicLabel}" (${level}).`;
+    if (topicMode === 'custom' && customTopic) {
+      return `Open our ${level} drive immediately with a sharp, concrete hook anchored on "${customTopic}" and one trade-off or cause-and-effect question. No generic greeting.`;
+    }
+    if (topicMode === 'news') {
+      return `Open our ${level} drive immediately with a concrete current-events hook grounded in today's news (preferring angles like ${seedHint || 'economy, geopolitics, or infrastructure'}) and one sharp question about incentives or second-order effects.`;
+    }
+    if (topicMode === 'random' && seedHint) {
+      return `Open our ${level} drive immediately by combining two domains from (${seedHint}) into one crisp tension question. Skip generic small talk.`;
+    }
+    return `Open our ${level} drive immediately with a concrete hook from (${seedHint || topicMode}) and one sharp trade-off or comparison question. Skip generic small talk.`;
   }
 
   const recent = messages.slice(-6);
@@ -269,8 +362,32 @@ function parseStructuredVoiceOutput(raw: string): {
   englishText: string;
   germanTranslation?: string;
   correctionFeedback?: string;
+  memoryUpdate?: DriveMemoryPayload;
 } {
-  const cleaned = raw.trim();
+  let cleaned = raw.trim();
+  let memoryUpdate: DriveMemoryPayload | undefined;
+
+  // Extract optional end-of-drive MEMORY_UPDATE: {...} line so it never leaks into spoken text
+  const memoryMatch = cleaned.match(/(?:^|\n)\s*MEMORY_UPDATE:\s*(\{[^\n]*\})/i);
+  if (memoryMatch) {
+    try {
+      const parsed = JSON.parse(memoryMatch[1]);
+      if (parsed && typeof parsed === 'object') {
+        memoryUpdate = {
+          covered_topics: Array.isArray(parsed.covered_topics)
+            ? parsed.covered_topics.map(String)
+            : [],
+          angles: Array.isArray(parsed.angles) ? parsed.angles.map(String) : [],
+          banned_next: Array.isArray(parsed.banned_next) ? parsed.banned_next.map(String) : [],
+          follow_up: typeof parsed.follow_up === 'string' ? parsed.follow_up : '',
+        };
+      }
+    } catch {
+      // ignore malformed memory JSON
+    }
+    cleaned = cleaned.replace(memoryMatch[0], '').trim();
+  }
+
   const deMatch = cleaned.match(/(?:^|\n)\s*(?:\[DE\]|DE:|Deutsch:)\s*/i) || cleaned.match(/\[DE\]\s*/i);
   const tipMatch = cleaned.match(/(?:^|\n)\s*(?:\[TIP\]|TIP:)\s*/i) || cleaned.match(/\[TIP\]\s*/i);
 
@@ -308,6 +425,7 @@ function parseStructuredVoiceOutput(raw: string): {
     englishText,
     germanTranslation: germanTranslation || undefined,
     correctionFeedback: correctionFeedback || undefined,
+    memoryUpdate,
   };
 }
 
@@ -452,16 +570,18 @@ export async function POST(request: Request): Promise<Response> {
           let timedOut = false;
           const onClientAbort = () => attemptAbort.abort();
           request.signal.addEventListener('abort', onClientAbort, { once: true });
+          const attemptTimeout = payload.topicMode === 'news' ? 9500 : ATTEMPT_TIMEOUT_MS;
           const timer = setTimeout(() => {
             timedOut = true;
             attemptAbort.abort();
-          }, ATTEMPT_TIMEOUT_MS);
+          }, attemptTimeout);
 
           try {
             const attemptStartMs = Date.now();
             let thinkingLevel = getThinkingLevelForModel(model);
+            let useSearchTool = payload.topicMode === 'news' && !payload.requestMemoryWrapUp;
 
-            const executeUpstreamFetch = (levelToUse: 'minimal' | 'low') =>
+            const executeUpstreamFetch = (levelToUse: 'minimal' | 'low', enableSearch: boolean) =>
               fetch(GOOGLE_INTERACTIONS_URL, {
                 method: 'POST',
                 headers: {
@@ -474,6 +594,7 @@ export async function POST(request: Request): Promise<Response> {
                   model,
                   input,
                   system_instruction: systemInstruction,
+                  ...(enableSearch ? { tools: [{ type: 'google_search' }] } : {}),
                   generation_config: {
                     thinking_level: levelToUse,
                   },
@@ -483,18 +604,29 @@ export async function POST(request: Request): Promise<Response> {
                 signal: attemptAbort.signal,
               });
 
-            let upstreamRes = await executeUpstreamFetch(thinkingLevel);
+            let upstreamRes = await executeUpstreamFetch(thinkingLevel, useSearchTool);
 
-            // Auto-fallback if a model ever rejects thinking_level: "minimal" with HTTP 400
-            if (!upstreamRes.ok && upstreamRes.status === 400 && thinkingLevel === 'minimal') {
+            // Auto-fallback if a model rejects thinking_level: "minimal" or google_search tool with HTTP 400
+            if (!upstreamRes.ok && upstreamRes.status === 400) {
               const probeBody = await upstreamRes.text().catch(() => '');
-              if (/thinking/i.test(probeBody)) {
-                console.warn(
-                  `[Vercel /api/chat/stream] ${model} rejected thinking_level "minimal", switching to "low"`
-                );
-                modelsRequiringLowThinking.add(model);
-                thinkingLevel = 'low';
-                upstreamRes = await executeUpstreamFetch('low');
+              const rejectedThinking = thinkingLevel === 'minimal' && /thinking/i.test(probeBody);
+              const rejectedSearch = useSearchTool && /(tool|search|grounding)/i.test(probeBody);
+
+              if (rejectedThinking || rejectedSearch) {
+                if (rejectedThinking) {
+                  console.warn(
+                    `[Vercel /api/chat/stream] ${model} rejected thinking_level "minimal", switching to "low"`
+                  );
+                  modelsRequiringLowThinking.add(model);
+                  thinkingLevel = 'low';
+                }
+                if (rejectedSearch) {
+                  console.warn(
+                    `[Vercel /api/chat/stream] ${model} rejected google_search tool, retrying without tool`
+                  );
+                  useSearchTool = false;
+                }
+                upstreamRes = await executeUpstreamFetch(thinkingLevel, useSearchTool);
               } else {
                 upstreamRes = new Response(probeBody, {
                   status: 400,

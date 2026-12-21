@@ -85,7 +85,7 @@ export async function POST(request: Request): Promise<Response> {
     .join('\n');
 
   const systemInstruction = `You are a certified ESL examiner. Evaluate the Learner's English at CEFR ${level} on topic "${topic}" (${durationMinutes} min).
-Return scores (0-100) for grammarScore, vocabScore, fluencyScore, overallScore; a concise encouraging German feedbackSummary (2 paragraphs); 2-4 corrections with German explanationDe; and 3-5 useful vocabularyHarvest items.`;
+Return scores (0-100) for grammarScore, vocabScore, fluencyScore, overallScore; a concise encouraging German feedbackSummary (2 paragraphs); 2-4 corrections with German explanationDe; 3-5 useful vocabularyHarvest items; and memoryUpdate summarizing the drive's covered_topics, angles, banned_next (always include "food" and "gym" plus key topics covered today to avoid repeats), and a short optional follow_up angle for a future drive.`;
 
   const evaluationSchema = {
     type: 'object',
@@ -120,6 +120,16 @@ Return scores (0-100) for grammarScore, vocabScore, fluencyScore, overallScore; 
           required: ['english', 'german', 'exampleSentence', 'cefrLevel'],
         },
       },
+      memoryUpdate: {
+        type: 'object',
+        properties: {
+          covered_topics: { type: 'array', items: { type: 'string' } },
+          angles: { type: 'array', items: { type: 'string' } },
+          banned_next: { type: 'array', items: { type: 'string' } },
+          follow_up: { type: 'string' },
+        },
+        required: ['covered_topics', 'angles', 'banned_next', 'follow_up'],
+      },
     },
     required: [
       'grammarScore',
@@ -129,6 +139,7 @@ Return scores (0-100) for grammarScore, vocabScore, fluencyScore, overallScore; 
       'feedbackSummary',
       'corrections',
       'vocabularyHarvest',
+      'memoryUpdate',
     ],
   };
 

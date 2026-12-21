@@ -7,10 +7,18 @@ import {
 } from '../types/index.ts';
 import { GEMINI_CONFIG } from '../config/geminiConfig.ts';
 
+export interface DriveMemoryUpdate {
+  covered_topics: string[];
+  angles: string[];
+  banned_next: string[];
+  follow_up: string;
+}
+
 export interface ChatResponse {
   englishText: string;
   germanTranslation?: string;
   correctionFeedback?: string;
+  memoryUpdate?: DriveMemoryUpdate;
   detectedCommand?: string;
   commandAcknowledgement?: string;
   suggestedFollowUp?: string;
@@ -34,6 +42,7 @@ export interface EvaluationResponse {
     exampleSentence: string;
     cefrLevel: string;
   }>;
+  memoryUpdate?: DriveMemoryUpdate;
 }
 
 export type ClientErrorCode =
@@ -276,22 +285,27 @@ class EnglishStreamSentenceExtractor {
       this.rawBuffer.match(/(?:^|\n)\s*(?:\[DE\]|DE:|Deutsch:)/i) || this.rawBuffer.match(/\[DE\]/i);
     const tipMatch =
       this.rawBuffer.match(/(?:^|\n)\s*(?:\[TIP\]|TIP:)/i) || this.rawBuffer.match(/\[TIP\]/i);
-    const markers = [deMatch?.index ?? -1, tipMatch?.index ?? -1].filter((i) => i !== -1);
+    const memMatch = this.rawBuffer.match(/(?:^|\n)\s*MEMORY_UPDATE:/i);
+    const markers = [
+      deMatch?.index ?? -1,
+      tipMatch?.index ?? -1,
+      memMatch?.index ?? -1,
+    ].filter((i) => i !== -1);
 
     let safeEnd = this.rawBuffer.length;
     if (markers.length > 0) {
       this.reachedMetaSection = true;
       safeEnd = Math.min(...markers);
     } else {
-      // Hold back trailing partial marker prefix like "[", "[D", "[DE", "[T", "[TI", "[TIP", "\nDE", "\nDeut"
+      // Hold back trailing partial marker prefix like "[", "[D", "[DE", "[T", "[TI", "[TIP", "\nDE", "\nDeut", "\nMEMORY"
       const lastBracket = this.rawBuffer.lastIndexOf('[');
       if (lastBracket !== -1 && this.rawBuffer.length - lastBracket <= 5) {
         safeEnd = lastBracket;
       } else {
         const lastNewline = this.rawBuffer.lastIndexOf('\n');
-        if (lastNewline !== -1 && this.rawBuffer.length - lastNewline <= 9) {
+        if (lastNewline !== -1 && this.rawBuffer.length - lastNewline <= 16) {
           const tail = this.rawBuffer.slice(lastNewline + 1).trim();
-          if (/^(de|deutsch|tip)/i.test(tail)) {
+          if (/^(de|deutsch|tip|mem|memory|memory_update)/i.test(tail)) {
             safeEnd = lastNewline;
           }
         }
@@ -461,8 +475,15 @@ export const geminiClientService = {
     correctionMode: CorrectionMode;
     translationMode: TranslationMode;
     timeRemainingMinutes?: number;
+    targetDurationMinutes?: number;
+    elapsedMinutes?: number;
+    exchangeCount?: number;
     currentSpeed?: number;
     isInitial?: boolean;
+    sessionSeedTopics?: string[];
+    recentHistorySummary?: string;
+    bannedThisSession?: string[];
+    requestMemoryWrapUp?: boolean;
     signal?: AbortSignal;
     onStatusUpdate?: (status: string) => void;
     onPartialText?: (englishSoFar: string) => void;
@@ -477,8 +498,15 @@ export const geminiClientService = {
       correctionMode,
       translationMode,
       timeRemainingMinutes,
+      targetDurationMinutes,
+      elapsedMinutes,
+      exchangeCount,
       currentSpeed,
       isInitial,
+      sessionSeedTopics,
+      recentHistorySummary,
+      bannedThisSession,
+      requestMemoryWrapUp,
       signal,
       onStatusUpdate,
       onPartialText,
@@ -492,7 +520,7 @@ export const geminiClientService = {
     const connectTimer = setTimeout(() => {
       connectTimedOut = true;
       totalGuard.controller.abort();
-    }, CLIENT_CONNECT_TIMEOUT_MS);
+    }, topicMode === 'news' ? 12000 : CLIENT_CONNECT_TIMEOUT_MS);
 
     const chatEndpointPath = GEMINI_CONFIG.chat.endpoint;
     const chatEndpointLabel = `${GEMINI_CONFIG.chat.apiMode} → ${chatEndpointPath}`;
@@ -513,8 +541,15 @@ export const geminiClientService = {
           correctionMode,
           translationMode,
           timeRemainingMinutes,
+          targetDurationMinutes,
+          elapsedMinutes,
+          exchangeCount,
           currentSpeed,
           isInitial,
+          sessionSeedTopics,
+          recentHistorySummary,
+          bannedThisSession,
+          requestMemoryWrapUp,
         }),
         signal: totalGuard.controller.signal,
       });

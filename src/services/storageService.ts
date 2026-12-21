@@ -1,8 +1,16 @@
-import { UserSettings, SessionReport, VocabularyItem, CorrectionItem, LearningStats } from '../types/index.ts';
+import {
+  UserSettings,
+  SessionReport,
+  VocabularyItem,
+  CorrectionItem,
+  LearningStats,
+  DriveMemoryEntry,
+} from '../types/index.ts';
 import { GEMINI_CONFIG } from '../config/geminiConfig.ts';
 
 const SETTINGS_KEY = 'drive_english_settings_v1';
 const STATS_KEY = 'drive_english_stats_v1';
+const DRIVE_MEMORY_KEY = 'drive_english_drive_memory_v1';
 
 export const DEFAULT_SETTINGS: UserSettings = {
   level: 'B1',
@@ -214,5 +222,42 @@ export const storageService = {
       this.saveStats(stats);
     }
     return stats;
+  },
+
+  loadDriveMemories(): DriveMemoryEntry[] {
+    try {
+      const data = localStorage.getItem(DRIVE_MEMORY_KEY);
+      if (data) {
+        const parsed = JSON.parse(data);
+        if (Array.isArray(parsed)) {
+          return parsed.slice(0, 10);
+        }
+      }
+    } catch (e) {
+      console.warn('Failed to load drive memories from localStorage', e);
+    }
+    return [];
+  },
+
+  addDriveMemory(entry: Omit<DriveMemoryEntry, 'id' | 'date'>): DriveMemoryEntry[] {
+    const current = this.loadDriveMemories();
+    const newEntry: DriveMemoryEntry = {
+      id: `mem-${Date.now()}`,
+      date: new Date().toISOString(),
+      mode: entry.mode,
+      covered_topics: Array.from(new Set((entry.covered_topics || []).map((s) => s.trim()).filter(Boolean))).slice(0, 8),
+      angles: Array.from(new Set((entry.angles || []).map((s) => s.trim()).filter(Boolean))).slice(0, 6),
+      banned_next: Array.from(
+        new Set(['food', 'gym', ...(entry.banned_next || []).map((s) => s.trim()).filter(Boolean)])
+      ).slice(0, 10),
+      follow_up: (entry.follow_up || '').trim().slice(0, 180),
+    };
+    const updated = [newEntry, ...current].slice(0, 8);
+    try {
+      localStorage.setItem(DRIVE_MEMORY_KEY, JSON.stringify(updated));
+    } catch (e) {
+      console.warn('Failed to save drive memories to localStorage', e);
+    }
+    return updated;
   },
 };

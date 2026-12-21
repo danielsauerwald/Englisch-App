@@ -67,6 +67,16 @@ export interface SessionReport {
   messagesCount: number;
 }
 
+export interface DriveMemoryEntry {
+  id: string;
+  date: string;
+  mode: TopicMode;
+  covered_topics: string[];
+  angles: string[];
+  banned_next: string[];
+  follow_up: string;
+}
+
 export interface LearningStats {
   totalMinutes: number;
   totalSessions: number;

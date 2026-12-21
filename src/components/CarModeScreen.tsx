@@ -33,6 +33,12 @@ import {
   formatErrorDiagnostics,
   type FormattedErrorDiagnostics,
 } from '../services/geminiClientService.ts';
+import { storageService } from '../services/storageService.ts';
+import {
+  pickSessionSeedTopics,
+  formatRecentHistorySummary,
+  buildInitialBannedTopics,
+} from '../services/topicSeedService.ts';
 
 interface CarModeScreenProps {
   settings: UserSettings;
@@ -106,6 +112,27 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   const activeRequestAbortRef = useRef<AbortController | null>(null);
   const pendingRetryTurnRef = useRef<PendingTurn | null>(null);
   const sessionPhaseRef = useRef<SessionPhase>('initializing');
+
+  // Anti-Loop & Diversity Runtime Context (persisted across last 3-5 drives)
+  const initialMemoriesRef = useRef(storageService.loadDriveMemories());
+  const recentHistorySummaryRef = useRef<string>(
+    formatRecentHistorySummary(initialMemoriesRef.current)
+  );
+  const bannedThisSessionRef = useRef<string[]>(
+    buildInitialBannedTopics(
+      initialMemoriesRef.current,
+      settings.topicMode,
+      settings.customTopic
+    )
+  );
+  const sessionSeedTopicsRef = useRef<string[]>(
+    pickSessionSeedTopics(
+      settings.topicMode,
+      bannedThisSessionRef.current,
+      settings.customTopic
+    )
+  );
+  const hasSavedDriveMemoryRef = useRef<boolean>(false);
 
   // Keep refs fresh
   const messagesRef = useRef<ConversationMessage[]>([]);
@@ -398,6 +425,8 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       }
 
       const minutesLeft = Math.max(1, Math.ceil(secondsRemainingRef.current / 60));
+      const elapsedMinutes = Math.floor((Date.now() - sessionStartTimeRef.current) / 60000);
+      const exchangeCount = currentHistory.filter((m) => m.role === 'user').length;
 
       const turnStartedAt = Date.now();
       let firstTokenLogged = false;
@@ -472,8 +501,14 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           correctionMode: settings.correctionMode,
           translationMode: activeTranslationMode,
           timeRemainingMinutes: minutesLeft,
+          targetDurationMinutes: settings.durationMinutes,
+          elapsedMinutes,
+          exchangeCount,
           currentSpeed: currentSpeedRef.current,
           isInitial: isInitialGreeting,
+          sessionSeedTopics: sessionSeedTopicsRef.current,
+          recentHistorySummary: recentHistorySummaryRef.current,
+          bannedThisSession: bannedThisSessionRef.current,
           signal: controller.signal,
           onStatusUpdate: (msg: string) => {
             if (!controller.signal.aborted && sessionPhaseRef.current !== 'speaking') {
@@ -559,6 +594,14 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
 
         const germanText = data.germanTranslation?.trim() || undefined;
         const correctionFeedback = data.correctionFeedback?.trim() || undefined;
+
+        if (data.memoryUpdate && !hasSavedDriveMemoryRef.current) {
+          hasSavedDriveMemoryRef.current = true;
+          storageService.addDriveMemory({
+            mode: settings.topicMode,
+            ...data.memoryUpdate,
+          });
+        }
 
         const assistantMsg: ConversationMessage = {
           id: `msg-${Date.now()}-assistant`,
@@ -871,7 +914,17 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         setTimeout(() => setCommandFeedback(null), 2800);
       } else if (command === 'new_topic') {
         setCommandFeedback('Themenwechsel…');
-        sendToGemini("Let's switch to a completely new, exciting topic!", 'random');
+        // Ban previous seed topics for the rest of this drive and draw 3 fresh non-cliché domains
+        const updatedBanned = Array.from(
+          new Set([...bannedThisSessionRef.current, ...sessionSeedTopicsRef.current])
+        ).slice(0, 30);
+        bannedThisSessionRef.current = updatedBanned;
+        const freshSeeds = pickSessionSeedTopics('random', updatedBanned);
+        sessionSeedTopicsRef.current = freshSeeds;
+        sendToGemini(
+          `Let's pivot immediately to a completely new domain from (${freshSeeds.join(' | ')}) and ask one sharp trade-off question.`,
+          'random'
+        );
         setTimeout(() => setCommandFeedback(null), 2500);
       } else if (command === 'finish') {
         setCommandFeedback('Fahrt wird beendet…');
@@ -1236,7 +1289,19 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
             </div>
 
             <button
-              onClick={onExitWithoutSave}
+              onClick={() => {
+                if (messagesRef.current.length >= 2 && !hasSavedDriveMemoryRef.current) {
+                  hasSavedDriveMemoryRef.current = true;
+                  storageService.addDriveMemory({
+                    mode: settings.topicMode,
+                    covered_topics: sessionSeedTopicsRef.current.slice(0, 3),
+                    angles: [settings.topicMode === 'custom' && settings.customTopic ? settings.customTopic : settings.topicMode],
+                    banned_next: ['food', 'gym', ...sessionSeedTopicsRef.current.slice(0, 2)],
+                    follow_up: '',
+                  });
+                }
+                onExitWithoutSave();
+              }}
               className="w-8 h-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-blue-950/70 border border-blue-500/20 text-xs cursor-pointer shrink-0 transition-colors"
               title="Zurück zum Setup"
               aria-label="Zurück zum Setup"

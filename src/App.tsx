@@ -131,8 +131,14 @@ export default function App() {
         messagesCount: messages.length,
       };
 
-      // Save to localStorage
+      // Save to localStorage (stats + anti-loop drive memory for next 3-5 drives)
       const updatedStats = storageService.addSessionReport(newReport);
+      if (evalData.memoryUpdate) {
+        storageService.addDriveMemory({
+          mode: settings.topicMode,
+          ...evalData.memoryUpdate,
+        });
+      }
       setStats(updatedStats);
       setEvaluationReport(newReport);
     } catch (err: any) {
