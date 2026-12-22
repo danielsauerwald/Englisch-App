@@ -61,7 +61,7 @@ interface QueuedChunk {
 }
 
 // Echo protection & robust barge-in tuning constants
-const POST_SPEECH_RESUME_MS = 300; // Wait ~300ms after TTS ends before accepting mic input again
+const POST_SPEECH_RESUME_MS = 200; // Brief tail guard only when recognition stayed open during TTS
 const BARGE_IN_GRACE_MS = 1500; // Never interrupt during the first 1.5s of TTS playback
 const BARGE_IN_SUSTAINED_MS = 700; // User must speak non-echo text for >= 700ms to barge in
 
@@ -77,6 +77,7 @@ class SpeechService {
   private isIntentionalAbort: boolean = false;
   private autoListenEnabled: boolean = true;
   private restartTimeout: ReturnType<typeof setTimeout> | null = null;
+  private startGuardTimeout: ReturnType<typeof setTimeout> | null = null;
   private bargeInGraceTimeout: ReturnType<typeof setTimeout> | null = null;
 
   // Barge-in & Echo-Protection state (default: OFF; Echo-Filter only active when speaking AND allowBargeIn === true)
@@ -85,7 +86,8 @@ class SpeechService {
   private postSpeechIgnoreUntil: number = 0;
   private currentSpokenText: string = '';
   private bargeInSpeechStartAt: number | null = null;
-  private ignoredResultIndexes: Set<number> = new Set();
+  private ignoredFinalIndexes: Set<number> = new Set();
+  private ignoredInterimByIndex: Map<number, string> = new Map();
   private consumedResultIndexes: Set<number> = new Set();
   private lastResultCount: number = 0;
 
@@ -211,20 +213,26 @@ class SpeechService {
     }
   }
 
+  public isRecognitionActive(): boolean {
+    return this.isRecognitionRunning;
+  }
+
+  public isInputMuted(): boolean {
+    return this.isMicInputMuted;
+  }
+
   /**
    * Soft-mutes incoming recognition results in software without calling recognition.abort()/start(),
    * preventing Android Chrome's repeated start/stop chime sound between turns.
    */
   public setMicInputMuted(muted: boolean): void {
     this.isMicInputMuted = Boolean(muted);
-    if (this.isMicInputMuted && this.lastResultCount > 0) {
-      for (let i = 0; i < this.lastResultCount; ++i) {
-        this.ignoredResultIndexes.add(i);
-      }
-    }
-    if (!this.isMicInputMuted && this.autoListenEnabled && !this.isSpeakingAudio()) {
-      if (!this.isRecognitionRunning && !this.isStartingRecognition) {
-        this.scheduleRestart(200, 'unmute_ensure_listening', false);
+    if (!this.isMicInputMuted) {
+      this.isIntentionalAbort = false;
+      if (this.autoListenEnabled && !this.isSpeakingAudio() && !this.isPreparingAudio) {
+        if (!this.isRecognitionRunning && !this.isStartingRecognition) {
+          this.scheduleRestart(150, 'unmute_ensure_listening', false);
+        }
       }
     }
   }
@@ -336,6 +344,7 @@ class SpeechService {
   private markSpeechStarted(spokenText: string, sessionId: number): void {
     this.isPreparingAudio = false;
     this.isSpeaking = true;
+    this.isMicInputMuted = !this.allowBargeIn;
     this.speechStartedAt = Date.now();
     this.currentSpokenText = spokenText;
     this.bargeInSpeechStartAt = null;
@@ -382,8 +391,10 @@ class SpeechService {
     this.currentSpokenText = '';
     this.bargeInSpeechStartAt = null;
     this.isIntentionalAbort = false;
-    // Brief 300ms tail guard so residual speaker output doesn't slip in when recognition stayed open
-    this.postSpeechIgnoreUntil = Date.now() + POST_SPEECH_RESUME_MS;
+    // Brief tail guard ONLY if recognition stayed continuously open during TTS playback
+    this.postSpeechIgnoreUntil = this.isRecognitionRunning
+      ? Date.now() + POST_SPEECH_RESUME_MS
+      : 0;
 
     if (this.restartTimeout) {
       clearTimeout(this.restartTimeout);
@@ -395,7 +406,7 @@ class SpeechService {
         // Already running silently -> no recognition.start() needed, zero Android chime!
         this.recognitionCallbacks?.onStateChange(true);
       } else {
-        this.scheduleRestart(POST_SPEECH_RESUME_MS, 'post_speech_resume', false);
+        this.scheduleRestart(180, 'post_speech_resume', false);
       }
     }
   }
@@ -571,9 +582,30 @@ class SpeechService {
     this.recognitionCallbacks = callbacks;
   }
 
-  private markIndexesIgnored(event: any): void {
-    for (let i = event.resultIndex; i < event.results.length; ++i) {
-      this.ignoredResultIndexes.add(i);
+  private recordMutedResults(event: any): void {
+    if (!event?.results) return;
+    for (let i = 0; i < event.results.length; ++i) {
+      const result = event.results[i];
+      if (!result) continue;
+      if (result.isFinal) {
+        // Finalized results never change -> safe to ignore by index
+        this.ignoredFinalIndexes.add(i);
+        this.ignoredInterimByIndex.delete(i);
+      } else {
+        // Interim results may be reused for the user's NEXT sentence once unmuted!
+        // Store the muted text snapshot rather than permanently blacklisting the index.
+        const transcript = (result?.[0]?.transcript || '').trim();
+        if (transcript) {
+          this.ignoredInterimByIndex.set(i, transcript);
+        }
+      }
+    }
+  }
+
+  private clearStartGuard(): void {
+    if (this.startGuardTimeout) {
+      clearTimeout(this.startGuardTimeout);
+      this.startGuardTimeout = null;
     }
   }
 
@@ -586,36 +618,65 @@ class SpeechService {
     }
 
     if (this.recognition) {
-      this.abortListening();
+      // Detach handlers from old instance so its async onend can NEVER clobber the new instance
+      const oldRec = this.recognition;
+      oldRec.onstart = null;
+      oldRec.onresult = null;
+      oldRec.onerror = null;
+      oldRec.onend = null;
+      this.abortListening(false);
     }
 
-    const SpeechRecClass = window.SpeechRecognition || window.webkitSpeechRecognition;
-    this.recognition = new SpeechRecClass();
-    this.recognition.continuous = true;
-    this.recognition.interimResults = true;
-    this.recognition.lang = 'en-US';
+    // Always start a newly initialized recognition session unmuted and ready
+    this.isMicInputMuted = false;
+    this.isIntentionalAbort = false;
+    this.postSpeechIgnoreUntil = 0;
+    this.ignoredFinalIndexes.clear();
+    this.ignoredInterimByIndex.clear();
+    this.consumedResultIndexes.clear();
+    this.lastResultCount = 0;
 
-    this.recognition.onstart = () => {
+    const SpeechRecClass = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const rec = new SpeechRecClass();
+    this.recognition = rec;
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = 'en-US';
+
+    rec.onstart = () => {
+      if (this.recognition !== rec) return;
+      this.clearStartGuard();
       this.isRecognitionRunning = true;
       this.isStartingRecognition = false;
       this.isIntentionalAbort = false;
-      this.ignoredResultIndexes.clear();
+      this.ignoredFinalIndexes.clear();
+      this.ignoredInterimByIndex.clear();
       this.consumedResultIndexes.clear();
       this.lastResultCount = 0;
       console.info('[SpeechRecognition] onstart – Mikrofon aktiv', {
+        isMicInputMuted: this.isMicInputMuted,
         timestamp: new Date().toISOString(),
       });
       this.recognitionCallbacks?.onStateChange(true);
     };
 
-    this.recognition.onresult = (event: any) => {
+    rec.onresult = (event: any) => {
+      if (this.recognition !== rec) return;
       const now = Date.now();
       const speakingNow = this.isSpeakingAudio();
-      this.lastResultCount = event.results?.length || 0;
+      const resultLen = event.results?.length || 0;
 
-      // 1. Software-muted during AI thinking / TTS preparation or 300ms post-speech cooldown
+      // Detect Android Chrome internally resetting event.results without firing onstart
+      if (resultLen < this.lastResultCount) {
+        this.ignoredFinalIndexes.clear();
+        this.ignoredInterimByIndex.clear();
+        this.consumedResultIndexes.clear();
+      }
+      this.lastResultCount = resultLen;
+
+      // 1. Software-muted during AI thinking / TTS preparation or brief post-speech cooldown
       if (this.isMicInputMuted || this.isPreparingAudio || now < this.postSpeechIgnoreUntil) {
-        this.markIndexesIgnored(event);
+        this.recordMutedResults(event);
         console.info('[SpeechRecognition] Text verworfen: Mikrofon während Antwort/Nachlauf stummgeschaltet', {
           isMicInputMuted: this.isMicInputMuted,
           isPreparingAudio: this.isPreparingAudio,
@@ -628,14 +689,29 @@ class SpeechService {
       const interimParts: string[] = [];
       const newFinalIndexes: number[] = [];
 
-      // Collect ALL unignored results from 0 so multi-segment interim speech is never truncated
-      for (let i = 0; i < event.results.length; ++i) {
-        if (!speakingNow && (this.ignoredResultIndexes.has(i) || this.consumedResultIndexes.has(i))) {
+      // Collect ALL unconsumed results from 0 so multi-segment speech is never truncated
+      for (let i = 0; i < resultLen; ++i) {
+        if (!speakingNow && (this.ignoredFinalIndexes.has(i) || this.consumedResultIndexes.has(i))) {
           continue;
         }
         const result = event.results[i];
         const transcript = (result?.[0]?.transcript || '').trim();
         if (!transcript) continue;
+
+        // If this index held an interim snapshot while muted:
+        // ignore ONLY if the text is still unchanged; as soon as the user adds/changes words, accept it!
+        if (!speakingNow && this.ignoredInterimByIndex.has(i)) {
+          const mutedSnapshot = this.ignoredInterimByIndex.get(i) || '';
+          if (transcript.toLowerCase() === mutedSnapshot.toLowerCase()) {
+            if (result.isFinal) {
+              this.ignoredFinalIndexes.add(i);
+              this.ignoredInterimByIndex.delete(i);
+            }
+            continue;
+          }
+          // Text evolved after unmute -> user is speaking now, release this slot!
+          this.ignoredInterimByIndex.delete(i);
+        }
 
         if (result.isFinal) {
           finalParts.push(transcript);
@@ -661,7 +737,7 @@ class SpeechService {
       // 2. Active TTS playback: guard against echo (Echo-Filter runs ONLY here when allowBargeIn === true)
       if (speakingNow) {
         if (!this.allowBargeIn) {
-          this.markIndexesIgnored(event);
+          this.recordMutedResults(event);
           console.info(
             '[SpeechRecognition] Text verworfen: Audioausgabe läuft und Unterbrechen ist AUS',
             { recognizedText: combined }
@@ -671,7 +747,7 @@ class SpeechService {
 
         const msSinceStart = now - this.speechStartedAt;
         if (msSinceStart < BARGE_IN_GRACE_MS) {
-          this.markIndexesIgnored(event);
+          this.recordMutedResults(event);
           console.info(
             '[SpeechRecognition] Text verworfen: innerhalb der 1,5s Sperrfrist nach Ausgabestart',
             { recognizedText: combined, msSinceSpeechStart: msSinceStart }
@@ -680,7 +756,7 @@ class SpeechService {
         }
 
         if (this.isLikelyTtsEchoDuringPlayback(combined)) {
-          this.markIndexesIgnored(event);
+          this.recordMutedResults(event);
           console.info(
             '[SpeechRecognition] Text verworfen: Echo-Filter (enthält Wörter der aktuellen Ausgabe)',
             { recognizedText: combined, msSinceSpeechStart: msSinceStart }
@@ -721,7 +797,9 @@ class SpeechService {
       }
     };
 
-    this.recognition.onerror = (event: any) => {
+    rec.onerror = (event: any) => {
+      if (this.recognition !== rec) return;
+      this.clearStartGuard();
       const errorCode = event?.error || 'unknown';
       this.isStartingRecognition = false;
 
@@ -744,7 +822,7 @@ class SpeechService {
 
       if (willRestart) {
         const retryDelay =
-          errorCode === 'audio-capture' || errorCode === 'network' ? 700 : 350;
+          errorCode === 'audio-capture' || errorCode === 'network' ? 700 : 300;
         this.scheduleRestart(retryDelay, `onerror:${errorCode}`, this.allowBargeIn);
       }
 
@@ -753,7 +831,9 @@ class SpeechService {
       }
     };
 
-    this.recognition.onend = () => {
+    rec.onend = () => {
+      if (this.recognition !== rec) return;
+      this.clearStartGuard();
       this.isRecognitionRunning = false;
       this.isStartingRecognition = false;
       const willRestart = !this.isIntentionalAbort && this.canListenNow(this.allowBargeIn);
@@ -761,6 +841,7 @@ class SpeechService {
       console.info('[SpeechRecognition] onend', {
         isIntentionalAbort: this.isIntentionalAbort,
         isSpeaking: this.isSpeakingAudio(),
+        isMicInputMuted: this.isMicInputMuted,
         autoListenEnabled: this.autoListenEnabled,
         willRestart,
         timestamp: new Date().toISOString(),
@@ -769,7 +850,7 @@ class SpeechService {
       this.recognitionCallbacks?.onStateChange(false);
 
       if (willRestart) {
-        this.scheduleRestart(300, 'onend_auto_restart', this.allowBargeIn);
+        this.scheduleRestart(250, 'onend_auto_restart', this.allowBargeIn);
       }
     };
   }
@@ -798,19 +879,41 @@ class SpeechService {
       clearTimeout(this.restartTimeout);
       this.restartTimeout = null;
     }
+    this.clearStartGuard();
 
     this.isIntentionalAbort = false;
     this.isStartingRecognition = true;
 
+    // Watchdog: Android Chrome occasionally drops start() without firing onstart/onerror/onend
+    this.startGuardTimeout = setTimeout(() => {
+      this.startGuardTimeout = null;
+      if (this.isStartingRecognition && !this.isRecognitionRunning) {
+        console.warn('[SpeechRecognition] start() hing >2.5s ohne onstart – setze zurück', {
+          reason,
+        });
+        this.isStartingRecognition = false;
+        try {
+          this.recognition?.abort();
+        } catch {
+          // ignore
+        }
+        if (this.canListenNow(force)) {
+          this.scheduleRestart(350, 'start_guard_retry', force);
+        }
+      }
+    }, 2500);
+
     console.info('[SpeechRecognition] start() aufgerufen', {
       reason,
       allowBargeIn: this.allowBargeIn,
+      isMicInputMuted: this.isMicInputMuted,
       timestamp: new Date().toISOString(),
     });
 
     try {
       this.recognition.start();
     } catch (err: any) {
+      this.clearStartGuard();
       this.isStartingRecognition = false;
       const isInvalidState =
         err?.name === 'InvalidStateError' || /already started/i.test(err?.message || '');
@@ -836,7 +939,8 @@ class SpeechService {
     }
   }
 
-  public abortListening(): void {
+  public abortListening(muteInput = true): void {
+    this.clearStartGuard();
     if (this.restartTimeout) {
       clearTimeout(this.restartTimeout);
       this.restartTimeout = null;
@@ -847,7 +951,9 @@ class SpeechService {
     }
 
     this.isIntentionalAbort = true;
-    this.isMicInputMuted = true;
+    if (muteInput) {
+      this.isMicInputMuted = true;
+    }
 
     if (this.recognition) {
       const wasActive = this.isRecognitionRunning || this.isStartingRecognition;
@@ -1523,8 +1629,23 @@ class SpeechService {
                 this.pcmNextStartTime = startAt + scaledDuration;
 
                 this.activePcmSources.add(source);
+                const expectedDoneMs = Math.max(
+                  1500,
+                  Math.ceil((startAt + scaledDuration - now) * 1000) + 1200
+                );
                 lastSourceEndedPromise = new Promise<void>((resolve) => {
+                  let done = false;
+                  const safetyTimer = setTimeout(() => {
+                    this.chunkStartTimers.delete(safetyTimer);
+                    finishSource();
+                  }, expectedDoneMs);
+                  this.chunkStartTimers.add(safetyTimer);
+
                   const finishSource = () => {
+                    if (done) return;
+                    done = true;
+                    clearTimeout(safetyTimer);
+                    this.chunkStartTimers.delete(safetyTimer);
                     this.pcmEndResolvers.delete(finishSource);
                     this.activePcmSources.delete(source);
                     try {

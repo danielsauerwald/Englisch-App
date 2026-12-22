@@ -755,6 +755,9 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         console.error('Gemini turn failed:', err);
         speechService.cancelSpeech();
         speechService.setMicInputMuted(false);
+        if (!isUserPausedRef.current) {
+          speechService.setAutoListen(true);
+        }
         const message =
           err instanceof GeminiClientError
             ? err.message
@@ -809,6 +812,10 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     const englishToTranslate = lastAssistantMsg?.content?.trim() || '';
 
     if (!englishToTranslate) {
+      speechService.setMicInputMuted(false);
+      if (!isUserPausedRef.current) {
+        speechService.setAutoListen(true);
+      }
       setCommandFeedback('Noch keine Aussage zum Übersetzen');
       setTimeout(() => setCommandFeedback(null), 2200);
       return;
@@ -1016,6 +1023,11 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         setCommandFeedback('Wiederhole Aussage');
         if (lastAiResponse.english) {
           speakAiText(lastAiResponse.english, undefined, lastAiResponse.german);
+        } else {
+          speechService.setMicInputMuted(false);
+          if (!isUserPausedRef.current) {
+            speechService.setAutoListen(true);
+          }
         }
         setTimeout(() => setCommandFeedback(null), 2500);
       } else if (command === 'translate') {
@@ -1268,30 +1280,106 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     [clearSilenceDebounce, commitBufferedSpeech, handleVoiceCommand, updateSessionPhase]
   );
 
-  // Keep SpeechRecognition callbacks continuously fresh
-  useEffect(() => {
-    speechService.updateRecognitionCallbacks({
-      onInterim: handleInterimSpeech,
-      onFinal: handleFinalSpeechChunk,
-      onBargeIn: triggerBargeIn,
-      onStateChange: (listening) => {
-        setIsListening(listening);
+  // Promote any unfinalized interim speech into the stable buffer when Android Chrome ends a recognition segment mid-sentence
+  const handleRecognitionStateChange = useCallback(
+    (listening: boolean) => {
+      setIsListening(listening);
+      if (listening) {
         if (
-          listening &&
           sessionPhaseRef.current === 'ready' &&
           silenceTimerRef.current === null &&
           !isUserPausedRef.current
         ) {
           setStatusMessage('Höre zu – du kannst sprechen');
         }
-      },
+        return;
+      }
+
+      // Recognition just ended (e.g. Android Chrome mid-sentence segment end):
+      // preserve unfinalized interim words so the restarted recognition appends instead of overwriting them!
+      const pendingInterim = interimBufferRef.current.trim();
+      if (
+        pendingInterim &&
+        !isFinishingRef.current &&
+        !hasTriggeredEndRef.current &&
+        !isUserPausedRef.current &&
+        sessionPhaseRef.current !== 'thinking' &&
+        sessionPhaseRef.current !== 'speaking' &&
+        !speechService.isSpeakingAudio() &&
+        !speechService.isPreparingSpeechAudio()
+      ) {
+        const existing = speechBufferRef.current.trim();
+        const promoted =
+          existing && existing.toLowerCase().endsWith(pendingInterim.toLowerCase())
+            ? existing
+            : `${existing} ${pendingInterim}`.trim();
+        speechBufferRef.current = promoted;
+        interimBufferRef.current = '';
+        setBufferedUserSpeech(promoted);
+        setLastUserSpeech(promoted);
+        setInterimTranscript('');
+
+        clearSilenceDebounce();
+        setIsWaitingToSend(true);
+        setStatusMessage('Höre zu – sende gleich…');
+        silenceTimerRef.current = setTimeout(() => {
+          commitBufferedSpeech();
+        }, responsePauseMsRef.current);
+      }
+    },
+    [clearSilenceDebounce, commitBufferedSpeech]
+  );
+
+  // Self-healing mic watchdog: if UI is in "Höre zu" (ready) and not paused, ensure mic is unmuted & active
+  useEffect(() => {
+    if (sessionPhase !== 'ready' || isUserPaused) return;
+    if (
+      !isFinishingRef.current &&
+      !hasTriggeredEndRef.current &&
+      !speechService.isSpeakingAudio() &&
+      !speechService.isPreparingSpeechAudio() &&
+      speechService.isInputMuted()
+    ) {
+      speechService.setMicInputMuted(false);
+    }
+    if (isListening) return;
+
+    const recoveryTimer = setTimeout(() => {
+      if (
+        !isFinishingRef.current &&
+        !hasTriggeredEndRef.current &&
+        !isUserPausedRef.current &&
+        sessionPhaseRef.current === 'ready' &&
+        !speechService.isSpeakingAudio() &&
+        !speechService.isPreparingSpeechAudio()
+      ) {
+        if (speechService.isInputMuted()) {
+          speechService.setMicInputMuted(false);
+        }
+        speechService.setAutoListen(true);
+        if (!speechService.isRecognitionActive()) {
+          speechService.startListening(false, 'ready_health_check');
+        }
+      }
+    }, 1000);
+
+    return () => clearTimeout(recoveryTimer);
+  }, [sessionPhase, isUserPaused, isListening]);
+
+  // Keep SpeechRecognition callbacks continuously fresh
+  useEffect(() => {
+    speechService.updateRecognitionCallbacks({
+      onInterim: handleInterimSpeech,
+      onFinal: handleFinalSpeechChunk,
+      onBargeIn: triggerBargeIn,
+      onStateChange: handleRecognitionStateChange,
       onError: (err) => {
         if (err === 'not-allowed' || err === 'service-not-allowed') {
           setStatusMessage('Mikrofon-Zugriff blockiert – bitte erlauben');
         }
       },
     });
-  }, [handleInterimSpeech, handleFinalSpeechChunk, triggerBargeIn]);
+  }, [handleInterimSpeech, handleFinalSpeechChunk, triggerBargeIn, handleRecognitionStateChange]);
 
   // Decoupled Startup
   useEffect(() => {
@@ -1300,17 +1388,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       onInterim: handleInterimSpeech,
       onFinal: handleFinalSpeechChunk,
       onBargeIn: triggerBargeIn,
-      onStateChange: (listening) => {
-        setIsListening(listening);
-        if (
-          listening &&
-          sessionPhaseRef.current === 'ready' &&
-          silenceTimerRef.current === null &&
-          !isUserPausedRef.current
-        ) {
-          setStatusMessage('Höre zu – du kannst sprechen');
-        }
-      },
+      onStateChange: handleRecognitionStateChange,
       onError: (err) => {
         if (err === 'not-allowed' || err === 'service-not-allowed') {
           setStatusMessage('Mikrofon-Zugriff blockiert – bitte erlauben');
