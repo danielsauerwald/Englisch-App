@@ -52,6 +52,7 @@ export interface NaturalSpeakOptions extends SpeakOptions {
   aiVoice?: AiVoiceName;
   level?: CEFRLevel;
   allowBrowserFallback?: boolean;
+  onChunkStart?: (lang: string, text: string) => void;
 }
 
 interface QueuedChunk {
@@ -100,6 +101,7 @@ class SpeechService {
   private naturalQueue: Array<{
     text: string;
     lang?: string;
+    rate?: number;
     chunks: Array<{ pcmBase64: string; sampleRate: number }>;
     done: boolean;
     failed: boolean;
@@ -109,6 +111,9 @@ class SpeechService {
   private naturalQueueStreamEnded: boolean = false;
   private isDrainingNaturalQueue: boolean = false;
   private hasNotifiedNaturalQueueStart: boolean = false;
+  private naturalQueueLastLang: string | null = null;
+  private chunkStartTimers: Set<ReturnType<typeof setTimeout>> = new Set();
+  private browserFallbackResolvers: Set<() => void> = new Set();
 
   // Ready-State & Streaming Speech Queue
   private isAudioReady: boolean = false;
@@ -842,11 +847,15 @@ class SpeechService {
     }
 
     this.isIntentionalAbort = true;
+    this.isMicInputMuted = true;
 
-    if (this.recognition && (this.isRecognitionRunning || this.isStartingRecognition)) {
-      console.info('[SpeechRecognition] stop/abort aufgerufen (pausiert)', {
-        timestamp: new Date().toISOString(),
-      });
+    if (this.recognition) {
+      const wasActive = this.isRecognitionRunning || this.isStartingRecognition;
+      if (wasActive) {
+        console.info('[SpeechRecognition] stop/abort aufgerufen (pausiert)', {
+          timestamp: new Date().toISOString(),
+        });
+      }
       try {
         this.recognition.abort();
       } catch {
@@ -858,7 +867,9 @@ class SpeechService {
       }
       this.isRecognitionRunning = false;
       this.isStartingRecognition = false;
-      this.recognitionCallbacks?.onStateChange(false);
+      if (wasActive) {
+        this.recognitionCallbacks?.onStateChange(false);
+      }
     }
   }
 
@@ -913,6 +924,9 @@ class SpeechService {
     this.naturalQueueStreamEnded = false;
     this.isDrainingNaturalQueue = false;
     this.hasNotifiedNaturalQueueStart = false;
+    this.naturalQueueLastLang = null;
+    this.chunkStartTimers.forEach((t) => clearTimeout(t));
+    this.chunkStartTimers.clear();
 
     if (this.restartTimeout) {
       clearTimeout(this.restartTimeout);
@@ -927,9 +941,17 @@ class SpeechService {
     this.cleanupActiveAudio();
 
     if (this.isSpeechSynthesisSupported()) {
-      window.speechSynthesis.cancel();
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore
+      }
       this.currentUtterance = null;
     }
+    // Immediately unblock any awaiting playBrowserFallbackText promise
+    this.browserFallbackResolvers.forEach((resolve) => resolve());
+    this.browserFallbackResolvers.clear();
+
     this.isPreparingAudio = false;
     this.isSpeaking = false;
     this.currentSpokenText = '';
@@ -938,13 +960,34 @@ class SpeechService {
 
   private pickVoice(voiceURI?: string | null, lang?: string): SpeechSynthesisVoice | null {
     const voices = window.speechSynthesis.getVoices();
+    const targetPrefix = lang ? lang.slice(0, 2).toLowerCase() : '';
+
+    // Only honor a saved voiceURI if its language matches the requested chunk language
     if (voiceURI) {
       const selected = voices.find((v) => v.voiceURI === voiceURI);
-      if (selected) return selected;
+      if (selected && (!targetPrefix || selected.lang.toLowerCase().startsWith(targetPrefix))) {
+        return selected;
+      }
     }
-    if (lang && lang.startsWith('de')) {
-      return voices.find((v) => v.lang.startsWith('de')) || null;
+
+    if (targetPrefix === 'de') {
+      return (
+        voices.find(
+          (v) =>
+            v.lang.toLowerCase().startsWith('de') &&
+            (v.name.includes('Google') ||
+              v.name.includes('Natural') ||
+              v.name.includes('Anna') ||
+              v.name.includes('Helena') ||
+              v.name.includes('Hedda') ||
+              v.name.includes('Siri'))
+        ) ||
+        voices.find((v) => v.lang.toLowerCase() === 'de-de') ||
+        voices.find((v) => v.lang.toLowerCase().startsWith('de')) ||
+        null
+      );
     }
+
     return (
       voices.find(
         (v) =>
@@ -1163,25 +1206,34 @@ class SpeechService {
     this.naturalQueueStreamEnded = false;
     this.isDrainingNaturalQueue = false;
     this.hasNotifiedNaturalQueueStart = false;
+    this.naturalQueueLastLang = null;
     this.pcmNextStartTime = 0;
     this.unlockAudioContext();
     return mySessionId;
   }
 
-  public enqueueNaturalChunk(sessionId: number, text: string, langOverride?: string): void {
+  public enqueueNaturalChunk(
+    sessionId: number,
+    text: string,
+    langOverride?: string,
+    rateOverride?: number
+  ): void {
     if (sessionId !== this.streamSessionId) return;
     const trimmed = text.trim();
     if (!trimmed) return;
 
     const options = this.naturalQueueOptions || {};
     const chunkLang = langOverride || options.lang || 'en-US';
-    const rate = Math.max(0.6, Math.min(1.4, options.rate ?? 1.0));
+    const isGerman = chunkLang.toLowerCase().startsWith('de');
+    const rawRate = rateOverride ?? (isGerman ? 1.0 : options.rate ?? 1.0);
+    const rate = Math.max(0.6, Math.min(1.4, rawRate));
     const controller = new AbortController();
     this.naturalQueueAbortControllers.add(controller);
 
     const item: {
       text: string;
       lang?: string;
+      rate?: number;
       chunks: Array<{ pcmBase64: string; sampleRate: number }>;
       done: boolean;
       failed: boolean;
@@ -1189,6 +1241,7 @@ class SpeechService {
     } = {
       text: trimmed,
       lang: chunkLang,
+      rate,
       chunks: [],
       done: false,
       failed: false,
@@ -1201,27 +1254,64 @@ class SpeechService {
       fn?.();
     };
 
-    geminiClientService
-      .synthesizeSpeechStream({
-        text: trimmed,
-        voice: options.aiVoice || 'Kore',
-        language: chunkLang,
-        rate,
-        level: options.level,
-        signal: controller.signal,
-        onAudioChunk: (pcmBase64, sampleRate) => {
-          if (sessionId !== this.streamSessionId || controller.signal.aborted) return;
-          item.chunks.push({ pcmBase64, sampleRate });
-          wake();
-        },
-      })
+    const runStreamWithRetry = async () => {
+      let receivedAny = false;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (sessionId !== this.streamSessionId || controller.signal.aborted) return;
+        try {
+          await geminiClientService.synthesizeSpeechStream({
+            text: trimmed,
+            voice: options.aiVoice || 'Kore',
+            language: chunkLang,
+            rate,
+            level: options.level,
+            signal: controller.signal,
+            onAudioChunk: (pcmBase64, sampleRate) => {
+              if (sessionId !== this.streamSessionId || controller.signal.aborted) return;
+              receivedAny = true;
+              item.chunks.push({ pcmBase64, sampleRate });
+              wake();
+            },
+          });
+          return;
+        } catch (err: any) {
+          if (controller.signal.aborted || err?.code === 'ABORTED' || sessionId !== this.streamSessionId) {
+            throw err;
+          }
+          const isTransient =
+            !receivedAny &&
+            attempt === 0 &&
+            (err?.status === 429 || err?.status === 503 || err?.code === 'OVERLOADED' || err?.code === 'TIMEOUT');
+          if (isTransient) {
+            console.warn('[TTS] Transient error, retrying natural voice once before fallback', {
+              lang: chunkLang,
+              status: err?.status || err?.code,
+            });
+            await new Promise<void>((resolve) => {
+              const retryTimer = setTimeout(() => {
+                this.chunkStartTimers.delete(retryTimer);
+                resolve();
+              }, 450);
+              this.chunkStartTimers.add(retryTimer);
+            });
+            continue;
+          }
+          throw err;
+        }
+      }
+    };
+
+    runStreamWithRetry()
       .then(() => {
         item.done = true;
         wake();
       })
       .catch((err) => {
         if (!controller.signal.aborted && err?.code !== 'ABORTED') {
-          console.warn('Streaming TTS chunk fallback:', err?.status || err?.code);
+          console.warn('Streaming TTS chunk fallback:', {
+            lang: chunkLang,
+            status: err?.status || err?.code,
+          });
         }
         item.failed = true;
         item.done = true;
@@ -1246,27 +1336,112 @@ class SpeechService {
     }
   }
 
+  private async waitForScheduledPcmToFinish(sessionId: number): Promise<void> {
+    if (sessionId !== this.streamSessionId || !this.audioCtx) return;
+    if (this.activePcmSources.size === 0 && this.pcmNextStartTime <= this.audioCtx.currentTime) {
+      return;
+    }
+    const remainingSec = Math.max(0, this.pcmNextStartTime - this.audioCtx.currentTime);
+    if (remainingSec > 0.02) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          this.chunkStartTimers.delete(timer);
+          resolve();
+        }, Math.ceil(remainingSec * 1000) + 50);
+        this.chunkStartTimers.add(timer);
+      });
+    }
+  }
+
   private async playBrowserFallbackText(
     sessionId: number,
     text: string,
     options: NaturalSpeakOptions,
     rate: number,
-    langOverride?: string
+    langOverride?: string,
+    preDelayMs = 0
   ): Promise<void> {
+    if (sessionId !== this.streamSessionId) return;
     if (options.allowBrowserFallback === false || !this.isSpeechSynthesisSupported()) {
       return;
     }
+
+    if (preDelayMs > 0) {
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(() => {
+          this.chunkStartTimers.delete(t);
+          resolve();
+        }, preDelayMs);
+        this.chunkStartTimers.add(t);
+      });
+      if (sessionId !== this.streamSessionId) return;
+    }
+
+    const chunkLang = langOverride || options.lang || 'en-US';
     await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (shouldCancelSynth = false) => {
+        if (settled) return;
+        settled = true;
+        if (startWatchdog) {
+          clearTimeout(startWatchdog);
+          startWatchdog = null;
+        }
+        this.browserFallbackResolvers.delete(forceFinish);
+        if (shouldCancelSynth && this.isSpeechSynthesisSupported()) {
+          try {
+            window.speechSynthesis.cancel();
+          } catch {
+            // ignore
+          }
+        }
+        if (this.currentUtterance === utterance) {
+          this.currentUtterance = null;
+        }
+        resolve();
+      };
+
+      const forceFinish = () => finish(true);
+      this.browserFallbackResolvers.add(forceFinish);
+
+      // Flush any stale queued browser utterance before speaking so two questions can NEVER overlap
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+
+      if (sessionId !== this.streamSessionId) {
+        finish(true);
+        return;
+      }
+
       const utterance = new SpeechSynthesisUtterance(text);
       this.currentUtterance = utterance;
       utterance.rate = Math.max(0.6, Math.min(1.4, rate));
       utterance.pitch = 1.0;
-      utterance.lang = langOverride || options.lang || 'en-US';
+      utterance.lang = chunkLang;
       const voice = this.pickVoice(options.voiceURI, utterance.lang);
       if (voice) utterance.voice = voice;
 
+      // Mobile browsers sometimes fail to fire onstart/onend if speechSynthesis is paused/wedged.
+      // CRITICAL: MUST cancel window.speechSynthesis on timeout so the utterance cannot wake up later!
+      let startWatchdog: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        console.warn('[SpeechSynthesis] Fallback utterance did not start within 4s – cancelling cleanly', {
+          lang: chunkLang,
+        });
+        finish(true);
+      }, 4000);
+
       utterance.onstart = () => {
-        if (sessionId !== this.streamSessionId) return;
+        if (startWatchdog) {
+          clearTimeout(startWatchdog);
+          startWatchdog = null;
+        }
+        if (sessionId !== this.streamSessionId) {
+          finish(true);
+          return;
+        }
         if (!this.hasNotifiedNaturalQueueStart) {
           this.hasNotifiedNaturalQueueStart = true;
           this.markSpeechStarted(text, sessionId);
@@ -1274,15 +1449,16 @@ class SpeechService {
         } else {
           this.currentSpokenText = `${this.currentSpokenText} ${text}`.trim();
         }
+        options.onChunkStart?.(chunkLang, text);
       };
-      utterance.onend = () => {
-        this.currentUtterance = null;
-        resolve();
-      };
-      utterance.onerror = () => {
-        this.currentUtterance = null;
-        resolve();
-      };
+      utterance.onend = () => finish(false);
+      utterance.onerror = () => finish(false);
+
+      try {
+        window.speechSynthesis.resume?.();
+      } catch {
+        // ignore
+      }
       window.speechSynthesis.speak(utterance);
     });
   }
@@ -1292,14 +1468,23 @@ class SpeechService {
     this.isDrainingNaturalQueue = true;
 
     const options = this.naturalQueueOptions || {};
-    const rate = Math.max(0.7, Math.min(1.3, options.rate ?? 1.0));
+    const defaultRate = Math.max(0.7, Math.min(1.3, options.rate ?? 1.0));
 
     try {
       while (sessionId === this.streamSessionId && this.naturalQueue.length > 0) {
         const item = this.naturalQueue.shift()!;
+        const itemLang = item.lang || options.lang || 'en-US';
+        const itemRate = Math.max(0.7, Math.min(1.3, item.rate ?? defaultRate));
+        const isLangSwitch = Boolean(
+          this.naturalQueueLastLang &&
+            this.naturalQueueLastLang.slice(0, 2).toLowerCase() !==
+              itemLang.slice(0, 2).toLowerCase()
+        );
+
         const ctx = this.unlockAudioContext();
         let scheduledAnyChunk = false;
         let lastSourceEndedPromise: Promise<void> | null = null;
+        let addedLangSwitchPause = false;
 
         if (ctx) {
           if (ctx.state === 'suspended') {
@@ -1323,12 +1508,18 @@ class SpeechService {
 
                 const source = ctx.createBufferSource();
                 source.buffer = audioBuffer;
-                source.playbackRate.value = rate;
+                source.playbackRate.value = itemRate;
                 source.connect(ctx.destination);
 
                 const now = ctx.currentTime;
-                const startAt = Math.max(now + 0.015, this.pcmNextStartTime);
-                const scaledDuration = audioBuffer.duration / rate;
+                let baseStart = this.pcmNextStartTime;
+                if (isLangSwitch && !addedLangSwitchPause) {
+                  addedLangSwitchPause = true;
+                  // Clean natural pause between English reply and German translation
+                  baseStart = Math.max(now + 0.015, this.pcmNextStartTime + 0.45);
+                }
+                const startAt = Math.max(now + 0.015, baseStart);
+                const scaledDuration = audioBuffer.duration / itemRate;
                 this.pcmNextStartTime = startAt + scaledDuration;
 
                 this.activePcmSources.add(source);
@@ -1355,8 +1546,21 @@ class SpeechService {
                     this.hasNotifiedNaturalQueueStart = true;
                     this.markSpeechStarted(item.text, sessionId);
                     options.onStart?.();
+                    options.onChunkStart?.(itemLang, item.text);
                   } else {
                     this.currentSpokenText = `${this.currentSpokenText} ${item.text}`.trim();
+                    const delayMs = Math.max(0, Math.round((startAt - now) * 1000));
+                    if (delayMs <= 25) {
+                      options.onChunkStart?.(itemLang, item.text);
+                    } else {
+                      const notifyTimer = setTimeout(() => {
+                        this.chunkStartTimers.delete(notifyTimer);
+                        if (sessionId === this.streamSessionId) {
+                          options.onChunkStart?.(itemLang, item.text);
+                        }
+                      }, delayMs);
+                      this.chunkStartTimers.add(notifyTimer);
+                    }
                   }
                 }
               }
@@ -1373,23 +1577,31 @@ class SpeechService {
         if (sessionId !== this.streamSessionId) return;
 
         if (scheduledAnyChunk) {
+          this.naturalQueueLastLang = itemLang;
           // If no more sentences are waiting in queue, wait for the final scheduled PCM buffer to finish playing
           if (this.naturalQueue.length === 0 && lastSourceEndedPromise) {
             await lastSourceEndedPromise;
           }
         } else {
-          // Streaming PCM unavailable or failed -> instant browser speech fallback (no silent stall)
-          await this.playBrowserFallbackText(sessionId, item.text, options, rate, item.lang);
+          // CRITICAL: If English played via PCM, wait until English audio finishes BEFORE speaking German fallback!
+          await this.waitForScheduledPcmToFinish(sessionId);
+          if (sessionId !== this.streamSessionId) return;
+
+          const preDelayMs = isLangSwitch ? 380 : this.naturalQueueLastLang ? 120 : 0;
+          await this.playBrowserFallbackText(
+            sessionId,
+            item.text,
+            options,
+            itemRate,
+            itemLang,
+            preDelayMs
+          );
+          this.naturalQueueLastLang = itemLang;
         }
       }
 
       // Ensure all scheduled PCM buffers finish before re-opening mic
-      if (sessionId === this.streamSessionId && this.activePcmSources.size > 0 && this.audioCtx) {
-        const remainingSec = Math.max(0, this.pcmNextStartTime - this.audioCtx.currentTime);
-        if (remainingSec > 0.02) {
-          await new Promise<void>((resolve) => setTimeout(resolve, Math.ceil(remainingSec * 1000) + 40));
-        }
-      }
+      await this.waitForScheduledPcmToFinish(sessionId);
     } finally {
       this.isDrainingNaturalQueue = false;
       if (sessionId === this.streamSessionId) {

@@ -224,8 +224,8 @@ const DEFAULT_OVERLOAD_MESSAGE = 'Modell vorübergehend ausgelastet – erneut v
 const CLIENT_CONNECT_TIMEOUT_MS = 9000;
 const CLIENT_TOTAL_TURN_TIMEOUT_MS = 18000;
 const CLIENT_EVAL_TIMEOUT_MS = 26000;
-const CLIENT_TTS_TIMEOUT_MS = 6500;
-const CLIENT_TTS_FIRST_CHUNK_TIMEOUT_MS = 5000;
+const CLIENT_TTS_TIMEOUT_MS = 7500;
+const CLIENT_TTS_FIRST_CHUNK_TIMEOUT_MS = 7500;
 
 function createLinkedController(
   externalSignal?: AbortSignal,

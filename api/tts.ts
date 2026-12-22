@@ -13,8 +13,8 @@ const GOOGLE_INTERACTIONS_URL =
   'https://generativelanguage.googleapis.com/v1beta/interactions';
 const ENDPOINT_LABEL = 'REST (Interactions API v1beta) → /api/tts';
 const ALLOWED_VOICES = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede'] as const;
-const FIRST_BYTE_TIMEOUT_MS = 4500;
-const UNARY_TIMEOUT_MS = 5500;
+const FIRST_BYTE_TIMEOUT_MS = 6500;
+const UNARY_TIMEOUT_MS = 7000;
 
 interface SpeechRequestPayload {
   text?: string;
@@ -144,32 +144,44 @@ function handleStreamingTts(
           };
 
           try {
-            const upstreamRes = await fetch(GOOGLE_INTERACTIONS_URL, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Accept: 'text/event-stream',
-                'x-goog-api-key': apiKey,
-                'User-Agent': 'aistudio-build',
-              },
-              body: JSON.stringify({
-                model,
-                input: [
-                  {
-                    type: 'text',
-                    text: cleanText,
-                    annotations: [{ type: 'speech_metadata', style }],
-                  },
-                ],
-                response_format: { type: 'audio' },
-                generation_config: {
-                  speech_config: [{ language, voice }],
+            const callUpstreamStream = (includeLanguage: boolean) =>
+              fetch(GOOGLE_INTERACTIONS_URL, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Accept: 'text/event-stream',
+                  'x-goog-api-key': apiKey,
+                  'User-Agent': 'aistudio-build',
                 },
-                stream: true,
-                store: false,
-              }),
-              signal: attemptAbort.signal,
-            });
+                body: JSON.stringify({
+                  model,
+                  input: [
+                    {
+                      type: 'text',
+                      text: cleanText,
+                      annotations: [{ type: 'speech_metadata', style }],
+                    },
+                  ],
+                  response_format: { type: 'audio' },
+                  generation_config: {
+                    speech_config: [includeLanguage ? { language, voice } : { voice }],
+                  },
+                  stream: true,
+                  store: false,
+                }),
+                signal: attemptAbort.signal,
+              });
+
+            let upstreamRes = await callUpstreamStream(true);
+            if (!upstreamRes.ok && upstreamRes.status === 400) {
+              const probeErr = await upstreamRes.text().catch(() => '');
+              console.warn('[Vercel /api/tts stream] HTTP 400 with language, retrying with auto language:', {
+                language,
+                model,
+                probeErr: probeErr.slice(0, 200),
+              });
+              upstreamRes = await callUpstreamStream(false);
+            }
 
             if (!upstreamRes.ok) {
               clearFirstByteTimer();
@@ -401,30 +413,36 @@ export async function POST(request: Request): Promise<Response> {
     const timer = setTimeout(() => ctrl.abort(), UNARY_TIMEOUT_MS);
 
     try {
-      const res = await fetch(GOOGLE_INTERACTIONS_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-          'User-Agent': 'aistudio-build',
-        },
-        body: JSON.stringify({
-          model,
-          input: [
-            {
-              type: 'text',
-              text: cleanText,
-              annotations: [{ type: 'speech_metadata', style }],
-            },
-          ],
-          response_format: { type: 'audio' },
-          generation_config: {
-            speech_config: [{ language, voice }],
+      const callUpstreamUnary = (includeLanguage: boolean) =>
+        fetch(GOOGLE_INTERACTIONS_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+            'User-Agent': 'aistudio-build',
           },
-          store: false,
-        }),
-        signal: ctrl.signal,
-      });
+          body: JSON.stringify({
+            model,
+            input: [
+              {
+                type: 'text',
+                text: cleanText,
+                annotations: [{ type: 'speech_metadata', style }],
+              },
+            ],
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [includeLanguage ? { language, voice } : { voice }],
+            },
+            store: false,
+          }),
+          signal: ctrl.signal,
+        });
+
+      let res = await callUpstreamUnary(true);
+      if (!res.ok && res.status === 400) {
+        res = await callUpstreamUnary(false);
+      }
 
       if (!res.ok) {
         const errBody = await res.text().catch(() => '');

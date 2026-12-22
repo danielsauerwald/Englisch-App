@@ -108,10 +108,12 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   const sessionStartTimeRef = useRef<number>(Date.now());
   const hasTriggeredEndRef = useRef<boolean>(false);
 
-  // Active request AbortController & manual retry context
+  // Active request AbortController, turn serialization & manual retry context
   const activeRequestAbortRef = useRef<AbortController | null>(null);
   const pendingRetryTurnRef = useRef<PendingTurn | null>(null);
   const sessionPhaseRef = useRef<SessionPhase>('initializing');
+  const activeTurnIdRef = useRef<number>(0);
+  const isFinishingRef = useRef<boolean>(false);
 
   // Anti-Loop & Diversity Runtime Context (persisted across last 3-5 drives)
   const initialMemoriesRef = useRef(storageService.loadDriveMemories());
@@ -272,11 +274,18 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     speechService.setAllowBargeIn(Boolean(settings.allowBargeIn));
 
     return () => {
+      isFinishingRef.current = true;
+      activeTurnIdRef.current += 1;
+      if (silenceTimerRef.current) {
+        clearTimeout(silenceTimerRef.current);
+        silenceTimerRef.current = null;
+      }
       activeRequestAbortRef.current?.abort();
       wakeLockService.release();
+      speechService.setAutoListen(false);
+      speechService.setMicInputMuted(true);
       speechService.cancelSpeech();
       speechService.abortListening();
-      speechService.setAutoListen(false);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -297,13 +306,30 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     setIsWaitingToSend(false);
   }, []);
 
-  // Wrap up & finish
+  // Wrap up & finish (idempotent: immediately kills all active turns, timers, audio & mic)
   const handleWrapUpAndFinish = useCallback(() => {
+    if (isFinishingRef.current) return;
+    isFinishingRef.current = true;
+    hasTriggeredEndRef.current = true;
+    activeTurnIdRef.current += 1;
+
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
     clearSilenceDebounce();
+    speechBufferRef.current = '';
+    interimBufferRef.current = '';
+    setBufferedUserSpeech('');
+    setInterimTranscript('');
+
     activeRequestAbortRef.current?.abort();
+    activeRequestAbortRef.current = null;
+    speechService.setAutoListen(false);
+    speechService.setMicInputMuted(true);
     speechService.cancelSpeech();
     speechService.abortListening();
-    speechService.setAutoListen(false);
+
     const elapsedMinutes = Math.max(
       1,
       Math.round((Date.now() - sessionStartTimeRef.current) / 60000)
@@ -311,15 +337,14 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     onFinishSession(messagesRef.current, elapsedMinutes);
   }, [clearSilenceDebounce, onFinishSession]);
 
-  // Timer countdown
+  // Timer countdown (pure state decrement; finish side-effect runs cleanly in separate effect)
   useEffect(() => {
     timerRef.current = setInterval(() => {
       setSecondsRemaining((prev) => {
         if (prev <= 1) {
-          if (timerRef.current) clearInterval(timerRef.current);
-          if (!hasTriggeredEndRef.current) {
-            hasTriggeredEndRef.current = true;
-            handleWrapUpAndFinish();
+          if (timerRef.current) {
+            clearInterval(timerRef.current);
+            timerRef.current = null;
           }
           return 0;
         }
@@ -328,9 +353,19 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     }, 1000);
 
     return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
     };
-  }, [handleWrapUpAndFinish]);
+  }, []);
+
+  // Trigger clean session finish once timer hits 0
+  useEffect(() => {
+    if (secondsRemaining <= 0 && !hasTriggeredEndRef.current) {
+      handleWrapUpAndFinish();
+    }
+  }, [secondsRemaining, handleWrapUpAndFinish]);
 
   /**
    * Starts natural Gemini TTS playback.
@@ -338,23 +373,41 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
    * avoiding any awkward silent pause while audio is still synthesizing.
    */
   const speakAiText = useCallback(
-    (english: string, onComplete?: () => void) => {
+    (english: string, onComplete?: () => void, germanTranslation?: string) => {
+      if (isFinishingRef.current || hasTriggeredEndRef.current) return;
+      const myTurnId = ++activeTurnIdRef.current;
+      clearSilenceDebounce();
+      activeRequestAbortRef.current?.abort();
+      speechService.setMicInputMuted(true);
+
       if (sessionPhaseRef.current !== 'thinking') {
         updateSessionPhase('thinking');
         setStatusMessage('Antwort wird vorbereitet…');
       }
 
-      speechService.speakNatural(english, {
+      const isStale = () => isFinishingRef.current || myTurnId !== activeTurnIdRef.current;
+
+      const qId = speechService.beginNaturalQueue({
         aiVoice: selectedVoiceRef.current,
         level: settings.level,
         voiceURI: settings.voiceURI,
         rate: currentSpeedRef.current,
         lang: 'en-US',
         onStart: () => {
+          if (isStale()) return;
           updateSessionPhase('speaking');
           setStatusMessage(`KI spricht (${selectedVoiceRef.current})`);
         },
+        onChunkStart: (lang) => {
+          if (isStale()) return;
+          if (lang.toLowerCase().startsWith('de')) {
+            setStatusMessage('Übersetzung (Deutsch)');
+          } else {
+            setStatusMessage(`KI spricht (${selectedVoiceRef.current})`);
+          }
+        },
         onEnd: () => {
+          if (isStale()) return;
           updateSessionPhase('ready');
           speechService.setMicInputMuted(false);
           if (!isUserPausedRef.current) {
@@ -364,6 +417,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           onComplete?.();
         },
         onError: () => {
+          if (isStale()) return;
           updateSessionPhase('ready');
           speechService.setMicInputMuted(false);
           if (!isUserPausedRef.current) {
@@ -373,8 +427,14 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           onComplete?.();
         },
       });
+
+      speechService.enqueueNaturalChunk(qId, english, 'en-US', currentSpeedRef.current);
+      if (translationModeRef.current === 'with_translation' && germanTranslation?.trim()) {
+        speechService.enqueueNaturalChunk(qId, germanTranslation.trim(), 'de-DE', 1.0);
+      }
+      speechService.endNaturalQueue(qId);
     },
-    [settings.level, settings.voiceURI, updateSessionPhase]
+    [clearSilenceDebounce, settings.level, settings.voiceURI, updateSessionPhase]
   );
 
   /**
@@ -388,9 +448,27 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       isInitialGreeting = false,
       alreadyAppendedUserMsg = false
     ) => {
+      // Never start a new AI question turn once the session timer has expired or is finishing
+      if (isFinishingRef.current || hasTriggeredEndRef.current || secondsRemainingRef.current <= 2) {
+        return;
+      }
+
+      const myTurnId = ++activeTurnIdRef.current;
+      clearSilenceDebounce();
+      speechBufferRef.current = '';
+      interimBufferRef.current = '';
+      setBufferedUserSpeech('');
+      setInterimTranscript('');
+
+      // Immediately stop any previous turn's network stream AND voice audio (Gemini PCM + browser fallback)
       activeRequestAbortRef.current?.abort();
+      speechService.cancelSpeech();
+
       const controller = new AbortController();
       activeRequestAbortRef.current = controller;
+
+      const isStaleTurn = () =>
+        controller.signal.aborted || isFinishingRef.current || myTurnId !== activeTurnIdRef.current;
 
       setApiError(null);
       setApiErrorDiag(null);
@@ -445,7 +523,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       const activeTranslationMode = translationModeRef.current;
 
       const revealNow = () => {
-        if (controller.signal.aborted || !pendingDisplay) return;
+        if (isStaleTurn() || !pendingDisplay) return;
         hasRevealedDisplay = true;
         setLastAiResponse({ ...pendingDisplay });
       };
@@ -459,7 +537,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           rate: currentSpeedRef.current,
           lang: 'en-US',
           onStart: () => {
-            if (controller.signal.aborted) return;
+            if (isStaleTurn()) return;
             console.info('[Turn Latency] audio started', {
               totalWaitMs: Date.now() - turnStartedAt,
             });
@@ -468,8 +546,16 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
             // Reveal the reply text at the EXACT millisecond voice audio starts playing!
             revealNow();
           },
+          onChunkStart: (lang) => {
+            if (isStaleTurn()) return;
+            if (lang.toLowerCase().startsWith('de')) {
+              setStatusMessage('Übersetzung (Deutsch)');
+            } else {
+              setStatusMessage(`KI spricht (${selectedVoiceRef.current})`);
+            }
+          },
           onEnd: () => {
-            if (controller.signal.aborted) return;
+            if (isStaleTurn()) return;
             if (!hasRevealedDisplay) revealNow();
             updateSessionPhase('ready');
             speechService.setMicInputMuted(false);
@@ -479,7 +565,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
             }
           },
           onError: () => {
-            if (controller.signal.aborted) return;
+            if (isStaleTurn()) return;
             if (!hasRevealedDisplay) revealNow();
             updateSessionPhase('ready');
             speechService.setMicInputMuted(false);
@@ -511,12 +597,12 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           bannedThisSession: bannedThisSessionRef.current,
           signal: controller.signal,
           onStatusUpdate: (msg: string) => {
-            if (!controller.signal.aborted && sessionPhaseRef.current !== 'speaking') {
+            if (!isStaleTurn() && sessionPhaseRef.current !== 'speaking') {
               setStatusMessage(msg);
             }
           },
           onPartialText: (englishSoFar: string) => {
-            if (controller.signal.aborted || !englishSoFar.trim()) return;
+            if (isStaleTurn() || !englishSoFar.trim()) return;
             if (!firstTokenLogged) {
               firstTokenLogged = true;
               console.info('[Turn Latency] first text token', {
@@ -534,7 +620,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
             }
           },
           onSentenceReady: (sentence: string) => {
-            if (controller.signal.aborted) return;
+            if (isStaleTurn()) return;
             const cleanSentence = sentence.trim();
             // Prefetch Sentence 1 immediately while the rest of the reply is still streaming
             if (!firstSentenceEnqueued && cleanSentence) {
@@ -547,7 +633,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
             }
           },
           onEnglishComplete: (fullEnglishText: string) => {
-            if (controller.signal.aborted || hasEnqueuedRemainder) return;
+            if (isStaleTurn() || hasEnqueuedRemainder) return;
             const cleanFull = fullEnglishText.trim();
             if (!cleanFull) return;
 
@@ -581,7 +667,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           },
         });
 
-        if (controller.signal.aborted) return;
+        if (isStaleTurn()) return;
 
         const assistantText = data.englishText?.trim();
         if (!assistantText) {
@@ -644,9 +730,18 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           }
         }
 
-        // In 'with_translation' mode, also speak the German translation aloud right after English
-        if (activeTranslationMode === 'with_translation' && germanText) {
-          speechService.enqueueNaturalChunk(qId, germanText, 'de-DE');
+        // In 'with_translation' mode, always speak the German translation aloud directly after English
+        const shouldSpeakGerman =
+          (activeTranslationMode === 'with_translation' ||
+            translationModeRef.current === 'with_translation') &&
+          Boolean(germanText);
+
+        if (shouldSpeakGerman && germanText) {
+          console.info('[Translation TTS] Enqueueing German translation after English', {
+            qId,
+            chars: germanText.length,
+          });
+          speechService.enqueueNaturalChunk(qId, germanText, 'de-DE', 1.0);
         }
 
         if (!hasEndedQueue) {
@@ -654,7 +749,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           speechService.endNaturalQueue(qId);
         }
       } catch (err: any) {
-        if (controller.signal.aborted || err?.code === 'ABORTED') {
+        if (isStaleTurn() || err?.code === 'ABORTED') {
           return;
         }
         console.error('Gemini turn failed:', err);
@@ -674,7 +769,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         }
       }
     },
-    [settings, updateSessionPhase]
+    [clearSilenceDebounce, settings, updateSessionPhase]
   );
 
   // Manual Retry handler
@@ -707,6 +802,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
 
   // Dedicated on-demand translation helper (works in ALL translation modes without polluting conversation history)
   const translateLastAiResponse = useCallback(async () => {
+    if (isFinishingRef.current || hasTriggeredEndRef.current) return;
     const lastAssistantMsg = [...messagesRef.current]
       .reverse()
       .find((m) => m.role === 'assistant');
@@ -718,11 +814,16 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
       return;
     }
 
+    const myTurnId = ++activeTurnIdRef.current;
+    clearSilenceDebounce();
     if (activeRequestAbortRef.current) {
       activeRequestAbortRef.current.abort();
     }
     const controller = new AbortController();
     activeRequestAbortRef.current = controller;
+
+    const isStale = () =>
+      controller.signal.aborted || isFinishingRef.current || myTurnId !== activeTurnIdRef.current;
 
     speechService.cancelSpeech();
     speechService.setMicInputMuted(true);
@@ -750,7 +851,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         signal: controller.signal,
       });
 
-      if (controller.signal.aborted) return;
+      if (isStale()) return;
 
       const germanText = (data.germanTranslation || data.englishText || '').trim();
       if (!germanText) {
@@ -779,12 +880,12 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         lang: 'de-DE',
         rate: 1.0,
         onStart: () => {
-          if (controller.signal.aborted) return;
+          if (isStale()) return;
           updateSessionPhase('speaking');
           setStatusMessage('Deutsche Übersetzung');
         },
         onEnd: () => {
-          if (controller.signal.aborted) return;
+          if (isStale()) return;
           updateSessionPhase('ready');
           speechService.setMicInputMuted(false);
           if (!isUserPausedRef.current) {
@@ -793,7 +894,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           }
         },
         onError: () => {
-          if (controller.signal.aborted) return;
+          if (isStale()) return;
           updateSessionPhase('ready');
           speechService.setMicInputMuted(false);
           if (!isUserPausedRef.current) {
@@ -803,7 +904,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         },
       });
     } catch (err: any) {
-      if (controller.signal.aborted || err?.code === 'ABORTED') return;
+      if (isStale() || err?.code === 'ABORTED') return;
       console.error('On-demand translation failed:', err);
       updateSessionPhase('ready');
       speechService.setMicInputMuted(false);
@@ -818,32 +919,61 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         activeRequestAbortRef.current = null;
       }
     }
-  }, [settings, updateSessionPhase]);
+  }, [clearSilenceDebounce, settings, updateSessionPhase]);
 
   // Execute Voice Command
   const handleVoiceCommand = useCallback(
     (command: VoiceCommandType) => {
-      const commandPlaybackCallbacks = {
-        onStart: () => {
-          updateSessionPhase('speaking');
-          setStatusMessage(`KI spricht (${selectedVoiceRef.current})`);
-        },
-        onEnd: () => {
-          updateSessionPhase('ready');
-          speechService.setMicInputMuted(false);
-          if (!isUserPausedRef.current) {
-            speechService.setAutoListen(true);
-            setStatusMessage('Höre zu – du kannst sprechen');
-          }
-        },
-        onError: () => {
-          updateSessionPhase('ready');
-          speechService.setMicInputMuted(false);
-          if (!isUserPausedRef.current) {
-            speechService.setAutoListen(true);
-            setStatusMessage('Höre zu – du kannst sprechen');
-          }
-        },
+      if (isFinishingRef.current || hasTriggeredEndRef.current) return;
+
+      if (command === 'finish') {
+        setCommandFeedback('Fahrt wird beendet…');
+        handleWrapUpAndFinish();
+        return;
+      }
+
+      const startCommandPlayback = (
+        text: string,
+        opts: { lang?: string; rate?: number; label?: string }
+      ) => {
+        const myTurnId = ++activeTurnIdRef.current;
+        clearSilenceDebounce();
+        activeRequestAbortRef.current?.abort();
+        speechService.setMicInputMuted(true);
+        updateSessionPhase('thinking');
+
+        const isStale = () => isFinishingRef.current || myTurnId !== activeTurnIdRef.current;
+
+        void speechService.speakNatural(text, {
+          aiVoice: selectedVoiceRef.current,
+          level: settings.level,
+          voiceURI: settings.voiceURI,
+          lang: opts.lang || 'en-US',
+          rate: opts.rate ?? currentSpeedRef.current,
+          onStart: () => {
+            if (isStale()) return;
+            updateSessionPhase('speaking');
+            setStatusMessage(opts.label || `KI spricht (${selectedVoiceRef.current})`);
+          },
+          onEnd: () => {
+            if (isStale()) return;
+            updateSessionPhase('ready');
+            speechService.setMicInputMuted(false);
+            if (!isUserPausedRef.current) {
+              speechService.setAutoListen(true);
+              setStatusMessage('Höre zu – du kannst sprechen');
+            }
+          },
+          onError: () => {
+            if (isStale()) return;
+            updateSessionPhase('ready');
+            speechService.setMicInputMuted(false);
+            if (!isUserPausedRef.current) {
+              speechService.setAutoListen(true);
+              setStatusMessage('Höre zu – du kannst sprechen');
+            }
+          },
+        });
       };
 
       if (command === 'slower') {
@@ -860,13 +990,8 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           responsePauseSeconds,
         });
         setCommandFeedback(`Sprechtempo: ${newSpeed.toFixed(2)}x`);
-        updateSessionPhase('thinking');
-        speechService.speakNatural('Okay. I will speak more slowly and clearly now.', {
-          aiVoice: selectedVoiceRef.current,
-          level: settings.level,
-          voiceURI: settings.voiceURI,
+        startCommandPlayback('Okay. I will speak more slowly and clearly now.', {
           rate: newSpeed,
-          ...commandPlaybackCallbacks,
         });
         setTimeout(() => setCommandFeedback(null), 2500);
       } else if (command === 'faster') {
@@ -883,30 +1008,23 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           responsePauseSeconds,
         });
         setCommandFeedback(`Sprechtempo: ${newSpeed.toFixed(2)}x`);
-        updateSessionPhase('thinking');
-        speechService.speakNatural('Okay, speeding up a little.', {
-          aiVoice: selectedVoiceRef.current,
-          level: settings.level,
-          voiceURI: settings.voiceURI,
+        startCommandPlayback('Okay, speeding up a little.', {
           rate: newSpeed,
-          ...commandPlaybackCallbacks,
         });
         setTimeout(() => setCommandFeedback(null), 2500);
       } else if (command === 'repeat') {
         setCommandFeedback('Wiederhole Aussage');
         if (lastAiResponse.english) {
-          speakAiText(lastAiResponse.english);
+          speakAiText(lastAiResponse.english, undefined, lastAiResponse.german);
         }
         setTimeout(() => setCommandFeedback(null), 2500);
       } else if (command === 'translate') {
         setCommandFeedback('Deutsche Übersetzung');
         if (lastAiResponse.german) {
-          updateSessionPhase('thinking');
-          speechService.speakNatural(lastAiResponse.german, {
-            aiVoice: selectedVoiceRef.current,
+          startCommandPlayback(lastAiResponse.german, {
             lang: 'de-DE',
             rate: 1.0,
-            ...commandPlaybackCallbacks,
+            label: 'Übersetzung (Deutsch)',
           });
         } else {
           void translateLastAiResponse();
@@ -926,12 +1044,10 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
           'random'
         );
         setTimeout(() => setCommandFeedback(null), 2500);
-      } else if (command === 'finish') {
-        setCommandFeedback('Fahrt wird beendet…');
-        handleWrapUpAndFinish();
       }
     },
     [
+      clearSilenceDebounce,
       handleWrapUpAndFinish,
       lastAiResponse,
       onUpdateSettings,
@@ -982,6 +1098,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
         });
       }
 
+      activeTurnIdRef.current += 1;
       activeRequestAbortRef.current?.abort();
       speechService.cancelSpeech();
       speechService.setMicInputMuted(false);
@@ -997,6 +1114,26 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   // Commit buffered speech (final + any unfinalized interim) after configurable response pause
   const commitBufferedSpeech = useCallback(() => {
     clearSilenceDebounce();
+    if (isFinishingRef.current || hasTriggeredEndRef.current || isUserPausedRef.current) {
+      speechBufferRef.current = '';
+      interimBufferRef.current = '';
+      setBufferedUserSpeech('');
+      setInterimTranscript('');
+      return;
+    }
+    if (
+      sessionPhaseRef.current === 'thinking' ||
+      sessionPhaseRef.current === 'speaking' ||
+      speechService.isSpeakingAudio() ||
+      speechService.isPreparingSpeechAudio()
+    ) {
+      speechBufferRef.current = '';
+      interimBufferRef.current = '';
+      setBufferedUserSpeech('');
+      setInterimTranscript('');
+      return;
+    }
+
     const combinedText = `${speechBufferRef.current} ${interimBufferRef.current}`.trim();
     speechBufferRef.current = '';
     interimBufferRef.current = '';
@@ -1021,16 +1158,23 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   // Handle Interim Speech: never cuts off mid-sentence; uses generous safety fallback only if browser stalls on car noise
   const handleInterimSpeech = useCallback(
     (text: string) => {
-      if (isUserPausedRef.current) return;
-      if (speechService.isSpeakingAudio() || sessionPhaseRef.current === 'speaking') {
-        console.info('[SpeechRecognition] Zwischentext im UI verworfen (App spricht noch)', {
+      if (isFinishingRef.current || hasTriggeredEndRef.current || isUserPausedRef.current) return;
+      if (
+        speechService.isSpeakingAudio() ||
+        speechService.isPreparingSpeechAudio() ||
+        sessionPhaseRef.current === 'speaking' ||
+        sessionPhaseRef.current === 'thinking'
+      ) {
+        console.info('[SpeechRecognition] Zwischentext im UI verworfen (App spricht/denkt noch)', {
           recognizedText: text,
           sessionPhase: sessionPhaseRef.current,
         });
         return;
       }
       if (sessionPhaseRef.current === 'initializing') {
+        activeTurnIdRef.current += 1;
         activeRequestAbortRef.current?.abort();
+        speechService.cancelSpeech();
         updateSessionPhase('ready');
       }
       if (apiError) {
@@ -1062,16 +1206,23 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
   // Handle Final Speech Chunk: waits the full user-configured responsePauseSeconds so multi-clause sentences stay complete
   const handleFinalSpeechChunk = useCallback(
     (chunk: string) => {
-      if (isUserPausedRef.current) return;
-      if (speechService.isSpeakingAudio() || sessionPhaseRef.current === 'speaking') {
-        console.info('[SpeechRecognition] Finaler Text im UI verworfen (App spricht noch)', {
+      if (isFinishingRef.current || hasTriggeredEndRef.current || isUserPausedRef.current) return;
+      if (
+        speechService.isSpeakingAudio() ||
+        speechService.isPreparingSpeechAudio() ||
+        sessionPhaseRef.current === 'speaking' ||
+        sessionPhaseRef.current === 'thinking'
+      ) {
+        console.info('[SpeechRecognition] Finaler Text im UI verworfen (App spricht/denkt noch)', {
           recognizedText: chunk,
           sessionPhase: sessionPhaseRef.current,
         });
         return;
       }
       if (sessionPhaseRef.current === 'initializing') {
+        activeTurnIdRef.current += 1;
         activeRequestAbortRef.current?.abort();
+        speechService.cancelSpeech();
         updateSessionPhase('ready');
       }
 
@@ -1213,6 +1364,7 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
     } else {
       setIsUserPaused(true);
       isUserPausedRef.current = true;
+      activeTurnIdRef.current += 1;
       clearSilenceDebounce();
       activeRequestAbortRef.current?.abort();
       speechService.setAutoListen(false);

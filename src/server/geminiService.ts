@@ -1478,7 +1478,7 @@ export async function synthesizeSpeechStream(
     let firstByteTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
       timedOut = true;
       attemptAbort.abort();
-    }, 4500);
+    }, 6500);
 
     const clearTimer = () => {
       if (firstByteTimer) {
@@ -1488,28 +1488,40 @@ export async function synthesizeSpeechStream(
     };
 
     try {
-      const stream = await audioAi.interactions.create(
-        {
-          model,
-          input: [
-            {
-              type: 'text',
-              text: cleanText,
-              annotations: [{ type: 'speech_metadata', style }],
+      const openTtsStream = (includeLanguage: boolean) =>
+        audioAi.interactions.create(
+          {
+            model,
+            input: [
+              {
+                type: 'text',
+                text: cleanText,
+                annotations: [{ type: 'speech_metadata', style }],
+              },
+            ],
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [includeLanguage ? { language, voice } : { voice }],
             },
-          ],
-          response_format: { type: 'audio' },
-          generation_config: {
-            speech_config: [{ language, voice }],
+            stream: true,
+            store: false,
           },
-          stream: true,
-          store: false,
-        },
-        {
-          signal: attemptAbort.signal,
-          timeout: 15000,
+          {
+            signal: attemptAbort.signal,
+            timeout: 15000,
+          }
+        );
+
+      let stream;
+      try {
+        stream = await openTtsStream(true);
+      } catch (openErr: any) {
+        if (extractStatusCode(openErr) === 400) {
+          stream = await openTtsStream(false);
+        } else {
+          throw openErr;
         }
-      );
+      }
 
       for await (const event of stream) {
         if (attemptAbort.signal.aborted) break;

@@ -429,7 +429,7 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
             {
               id: 'with_translation' as TranslationMode,
               title: 'Englisch + Deutsch',
-              desc: 'Die KI liefert bei jeder Aussage auch die deutsche Übersetzung.',
+              desc: 'Englisch wird gesprochen und direkt danach auf Deutsch vorgelesen & angezeigt.',
             },
             {
               id: 'on_demand' as TranslationMode,
