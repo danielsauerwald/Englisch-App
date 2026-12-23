@@ -1154,6 +1154,14 @@ export const CarModeScreen: React.FC<CarModeScreenProps> = ({
 
     if (!combinedText) return;
 
+    // Ignore 1-character road/engine noise artifacts (e.g. ".", "m", "a") that could trigger phantom AI turns
+    const letterCount = combinedText.replace(/[^a-zA-ZäöüÄÖÜß0-9]/g, '').length;
+    if (letterCount < 2) {
+      console.info('[SpeechRecognition] Störgeräusch verworfen (<2 Zeichen)', { combinedText });
+      return;
+    }
+
+    console.info('[SpeechRecognition] Sende Nutzertext an KI', { combinedText });
     setLastUserSpeech(combinedText);
     // Soft-mute immediately so any delayed browser isFinal echo from this same utterance is ignored
     speechService.setMicInputMuted(true);

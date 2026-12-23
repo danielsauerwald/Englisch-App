@@ -61,7 +61,8 @@ interface QueuedChunk {
 }
 
 // Echo protection & robust barge-in tuning constants
-const POST_SPEECH_RESUME_MS = 200; // Brief tail guard only when recognition stayed open during TTS
+const POST_SPEECH_RESUME_MS = 450; // Guard against residual cloud-STT packets if recognition stayed open
+const TTS_BORN_ECHO_WINDOW_MS = 1800; // Keep slots opened DURING AI TTS blocked while cloud STT flushes
 const BARGE_IN_GRACE_MS = 1500; // Never interrupt during the first 1.5s of TTS playback
 const BARGE_IN_SUSTAINED_MS = 700; // User must speak non-echo text for >= 700ms to barge in
 
@@ -83,11 +84,13 @@ class SpeechService {
   // Barge-in & Echo-Protection state (default: OFF; Echo-Filter only active when speaking AND allowBargeIn === true)
   private allowBargeIn: boolean = false;
   private speechStartedAt: number = 0;
+  private lastSpeechEndedAt: number = 0;
   private postSpeechIgnoreUntil: number = 0;
   private currentSpokenText: string = '';
   private bargeInSpeechStartAt: number | null = null;
   private ignoredFinalIndexes: Set<number> = new Set();
-  private ignoredInterimByIndex: Map<number, string> = new Map();
+  private ttsBornInterimByIndex: Map<number, string> = new Map();
+  private cooldownInterimByIndex: Map<number, string> = new Map();
   private consumedResultIndexes: Set<number> = new Set();
   private lastResultCount: number = 0;
 
@@ -112,6 +115,7 @@ class SpeechService {
   private naturalQueueOptions: NaturalSpeakOptions | null = null;
   private naturalQueueStreamEnded: boolean = false;
   private isDrainingNaturalQueue: boolean = false;
+  private isFinalizingNaturalQueue: boolean = false;
   private hasNotifiedNaturalQueueStart: boolean = false;
   private naturalQueueLastLang: string | null = null;
   private chunkStartTimers: Set<ReturnType<typeof setTimeout>> = new Set();
@@ -391,7 +395,8 @@ class SpeechService {
     this.currentSpokenText = '';
     this.bargeInSpeechStartAt = null;
     this.isIntentionalAbort = false;
-    // Brief tail guard ONLY if recognition stayed continuously open during TTS playback
+    this.lastSpeechEndedAt = Date.now();
+    // Tail guard ONLY if recognition stayed continuously open during TTS playback
     this.postSpeechIgnoreUntil = this.isRecognitionRunning
       ? Date.now() + POST_SPEECH_RESUME_MS
       : 0;
@@ -582,7 +587,7 @@ class SpeechService {
     this.recognitionCallbacks = callbacks;
   }
 
-  private recordMutedResults(event: any): void {
+  private recordMutedResults(event: any, isDuringTtsOrMute: boolean): void {
     if (!event?.results) return;
     for (let i = 0; i < event.results.length; ++i) {
       const result = event.results[i];
@@ -590,13 +595,21 @@ class SpeechService {
       if (result.isFinal) {
         // Finalized results never change -> safe to ignore by index
         this.ignoredFinalIndexes.add(i);
-        this.ignoredInterimByIndex.delete(i);
+        this.ttsBornInterimByIndex.delete(i);
+        this.cooldownInterimByIndex.delete(i);
       } else {
-        // Interim results may be reused for the user's NEXT sentence once unmuted!
-        // Store the muted text snapshot rather than permanently blacklisting the index.
         const transcript = (result?.[0]?.transcript || '').trim();
-        if (transcript) {
-          this.ignoredInterimByIndex.set(i, transcript);
+        if (!transcript) continue;
+        if (isDuringTtsOrMute) {
+          // Slot opened WHILE AI was speaking/muted -> keep isolated during cloud-STT flush window
+          this.ttsBornInterimByIndex.set(i, transcript);
+          this.cooldownInterimByIndex.delete(i);
+        } else if (!this.ttsBornInterimByIndex.has(i)) {
+          // Brand-new slot during post-speech cooldown -> snapshot only, releases if user keeps speaking
+          this.cooldownInterimByIndex.set(i, transcript);
+        } else {
+          // Existing TTS-born slot updating during cooldown -> keep tracking as TTS-born echo
+          this.ttsBornInterimByIndex.set(i, transcript);
         }
       }
     }
@@ -632,7 +645,8 @@ class SpeechService {
     this.isIntentionalAbort = false;
     this.postSpeechIgnoreUntil = 0;
     this.ignoredFinalIndexes.clear();
-    this.ignoredInterimByIndex.clear();
+    this.ttsBornInterimByIndex.clear();
+    this.cooldownInterimByIndex.clear();
     this.consumedResultIndexes.clear();
     this.lastResultCount = 0;
 
@@ -650,7 +664,8 @@ class SpeechService {
       this.isStartingRecognition = false;
       this.isIntentionalAbort = false;
       this.ignoredFinalIndexes.clear();
-      this.ignoredInterimByIndex.clear();
+      this.ttsBornInterimByIndex.clear();
+      this.cooldownInterimByIndex.clear();
       this.consumedResultIndexes.clear();
       this.lastResultCount = 0;
       console.info('[SpeechRecognition] onstart – Mikrofon aktiv', {
@@ -669,18 +684,21 @@ class SpeechService {
       // Detect Android Chrome internally resetting event.results without firing onstart
       if (resultLen < this.lastResultCount) {
         this.ignoredFinalIndexes.clear();
-        this.ignoredInterimByIndex.clear();
+        this.ttsBornInterimByIndex.clear();
+        this.cooldownInterimByIndex.clear();
         this.consumedResultIndexes.clear();
       }
       this.lastResultCount = resultLen;
 
-      // 1. Software-muted during AI thinking / TTS preparation or brief post-speech cooldown
-      if (this.isMicInputMuted || this.isPreparingAudio || now < this.postSpeechIgnoreUntil) {
-        this.recordMutedResults(event);
+      // 1. Software-muted during AI thinking / TTS preparation or post-speech cooldown
+      const mutedByState = this.isMicInputMuted || this.isPreparingAudio;
+      const inPostSpeechCooldown = now < this.postSpeechIgnoreUntil;
+      if (mutedByState || inPostSpeechCooldown) {
+        this.recordMutedResults(event, mutedByState || speakingNow);
         console.info('[SpeechRecognition] Text verworfen: Mikrofon während Antwort/Nachlauf stummgeschaltet', {
           isMicInputMuted: this.isMicInputMuted,
           isPreparingAudio: this.isPreparingAudio,
-          inPostSpeechCooldown: now < this.postSpeechIgnoreUntil,
+          inPostSpeechCooldown,
         });
         return;
       }
@@ -688,6 +706,8 @@ class SpeechService {
       const finalParts: string[] = [];
       const interimParts: string[] = [];
       const newFinalIndexes: number[] = [];
+      const msSinceSpeechEnd =
+        this.lastSpeechEndedAt > 0 ? Math.max(0, now - this.lastSpeechEndedAt) : Number.POSITIVE_INFINITY;
 
       // Collect ALL unconsumed results from 0 so multi-segment speech is never truncated
       for (let i = 0; i < resultLen; ++i) {
@@ -695,22 +715,58 @@ class SpeechService {
           continue;
         }
         const result = event.results[i];
-        const transcript = (result?.[0]?.transcript || '').trim();
+        let transcript = (result?.[0]?.transcript || '').trim();
         if (!transcript) continue;
 
-        // If this index held an interim snapshot while muted:
-        // ignore ONLY if the text is still unchanged; as soon as the user adds/changes words, accept it!
-        if (!speakingNow && this.ignoredInterimByIndex.has(i)) {
-          const mutedSnapshot = this.ignoredInterimByIndex.get(i) || '';
-          if (transcript.toLowerCase() === mutedSnapshot.toLowerCase()) {
+        // A. Slot that was opened DURING AI TTS playback/mute (delayed German/English speaker echo!):
+        if (!speakingNow && this.ttsBornInterimByIndex.has(i)) {
+          const prevEcho = this.ttsBornInterimByIndex.get(i) || '';
+          if (msSinceSpeechEnd < TTS_BORN_ECHO_WINDOW_MS) {
+            // Still inside cloud-STT flush window for the AI's own voice -> ignore completely!
             if (result.isFinal) {
               this.ignoredFinalIndexes.add(i);
-              this.ignoredInterimByIndex.delete(i);
+              this.ttsBornInterimByIndex.delete(i);
+            } else {
+              this.ttsBornInterimByIndex.set(i, transcript);
+            }
+            console.info('[SpeechRecognition] Text verworfen: verzögertes Lautsprecher-Echo (TTS-Slot)', {
+              slotIndex: i,
+              recognizedText: transcript,
+              msSinceSpeechEnd,
+            });
+            continue;
+          }
+
+          // After flush window: ignore if still identical to muted echo; otherwise strip echo prefix if reused
+          if (transcript.toLowerCase() === prevEcho.toLowerCase()) {
+            if (result.isFinal) {
+              this.ignoredFinalIndexes.add(i);
+              this.ttsBornInterimByIndex.delete(i);
             }
             continue;
           }
-          // Text evolved after unmute -> user is speaking now, release this slot!
-          this.ignoredInterimByIndex.delete(i);
+          if (prevEcho && transcript.toLowerCase().startsWith(prevEcho.toLowerCase())) {
+            transcript = transcript.slice(prevEcho.length).trim();
+          }
+          this.ttsBornInterimByIndex.delete(i);
+          if (!transcript) {
+            if (result.isFinal) this.ignoredFinalIndexes.add(i);
+            continue;
+          }
+        }
+
+        // B. Brand-new slot observed during brief post-speech cooldown:
+        // ignore ONLY if unchanged; as soon as the user keeps speaking, accept it!
+        if (!speakingNow && this.cooldownInterimByIndex.has(i)) {
+          const mutedSnapshot = this.cooldownInterimByIndex.get(i) || '';
+          if (transcript.toLowerCase() === mutedSnapshot.toLowerCase()) {
+            if (result.isFinal) {
+              this.ignoredFinalIndexes.add(i);
+              this.cooldownInterimByIndex.delete(i);
+            }
+            continue;
+          }
+          this.cooldownInterimByIndex.delete(i);
         }
 
         if (result.isFinal) {
@@ -737,7 +793,7 @@ class SpeechService {
       // 2. Active TTS playback: guard against echo (Echo-Filter runs ONLY here when allowBargeIn === true)
       if (speakingNow) {
         if (!this.allowBargeIn) {
-          this.recordMutedResults(event);
+          this.recordMutedResults(event, true);
           console.info(
             '[SpeechRecognition] Text verworfen: Audioausgabe läuft und Unterbrechen ist AUS',
             { recognizedText: combined }
@@ -747,7 +803,7 @@ class SpeechService {
 
         const msSinceStart = now - this.speechStartedAt;
         if (msSinceStart < BARGE_IN_GRACE_MS) {
-          this.recordMutedResults(event);
+          this.recordMutedResults(event, true);
           console.info(
             '[SpeechRecognition] Text verworfen: innerhalb der 1,5s Sperrfrist nach Ausgabestart',
             { recognizedText: combined, msSinceSpeechStart: msSinceStart }
@@ -756,7 +812,7 @@ class SpeechService {
         }
 
         if (this.isLikelyTtsEchoDuringPlayback(combined)) {
-          this.recordMutedResults(event);
+          this.recordMutedResults(event, true);
           console.info(
             '[SpeechRecognition] Text verworfen: Echo-Filter (enthält Wörter der aktuellen Ausgabe)',
             { recognizedText: combined, msSinceSpeechStart: msSinceStart }
@@ -1029,6 +1085,7 @@ class SpeechService {
     this.naturalQueueOptions = null;
     this.naturalQueueStreamEnded = false;
     this.isDrainingNaturalQueue = false;
+    this.isFinalizingNaturalQueue = false;
     this.hasNotifiedNaturalQueueStart = false;
     this.naturalQueueLastLang = null;
     this.chunkStartTimers.forEach((t) => clearTimeout(t));
@@ -1311,6 +1368,7 @@ class SpeechService {
     this.naturalQueue = [];
     this.naturalQueueStreamEnded = false;
     this.isDrainingNaturalQueue = false;
+    this.isFinalizingNaturalQueue = false;
     this.hasNotifiedNaturalQueueStart = false;
     this.naturalQueueLastLang = null;
     this.pcmNextStartTime = 0;
@@ -1435,11 +1493,28 @@ class SpeechService {
     if (sessionId !== this.streamSessionId) return;
     this.naturalQueueStreamEnded = true;
     if (!this.isDrainingNaturalQueue && this.naturalQueue.length === 0) {
-      const opts = this.naturalQueueOptions;
-      this.naturalQueueOptions = null;
-      this.markSpeechEnded(true);
-      opts?.onEnd?.();
+      void this.finalizeNaturalQueuePlayback(sessionId);
     }
+  }
+
+  private sleepForSession(sessionId: number, delayMs: number): Promise<boolean> {
+    if (sessionId !== this.streamSessionId) return Promise.resolve(false);
+    if (delayMs <= 0) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (stillValid: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.chunkStartTimers.delete(timer);
+        this.browserFallbackResolvers.delete(onCancel);
+        resolve(stillValid);
+      };
+      const onCancel = () => done(false);
+      const timer = setTimeout(() => done(sessionId === this.streamSessionId), delayMs);
+      this.chunkStartTimers.add(timer);
+      this.browserFallbackResolvers.add(onCancel);
+    });
   }
 
   private async waitForScheduledPcmToFinish(sessionId: number): Promise<void> {
@@ -1449,13 +1524,51 @@ class SpeechService {
     }
     const remainingSec = Math.max(0, this.pcmNextStartTime - this.audioCtx.currentTime);
     if (remainingSec > 0.02) {
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          this.chunkStartTimers.delete(timer);
-          resolve();
-        }, Math.ceil(remainingSec * 1000) + 50);
-        this.chunkStartTimers.add(timer);
-      });
+      await this.sleepForSession(sessionId, Math.ceil(remainingSec * 1000) + 50);
+    }
+  }
+
+  /**
+   * Waits for real hardware/Bluetooth speaker drain + cloud STT tail while keeping the mic muted,
+   * so the AI's final German/English words never bleed into "Höre zu" as a phantom user turn.
+   */
+  private async waitForAcousticDrain(sessionId: number): Promise<boolean> {
+    if (sessionId !== this.streamSessionId) return false;
+    if (!this.hasNotifiedNaturalQueueStart || !this.isRecognitionRunning) {
+      return sessionId === this.streamSessionId;
+    }
+    const ctxAny = this.audioCtx as (AudioContext & { outputLatency?: number; baseLatency?: number }) | null;
+    const rawLatency = ctxAny?.outputLatency || ctxAny?.baseLatency || 0;
+    const clampedLatencyMs = Math.max(0, Math.min(600, Math.round(rawLatency * 1000)));
+    const drainMs = Math.min(1100, Math.max(650, clampedLatencyMs + 500));
+    return this.sleepForSession(sessionId, drainMs);
+  }
+
+  private async finalizeNaturalQueuePlayback(sessionId: number): Promise<void> {
+    if (
+      sessionId !== this.streamSessionId ||
+      this.isDrainingNaturalQueue ||
+      this.isFinalizingNaturalQueue
+    ) {
+      return;
+    }
+    if (this.naturalQueue.length > 0 || !this.naturalQueueStreamEnded) return;
+
+    this.isFinalizingNaturalQueue = true;
+    try {
+      await this.waitForScheduledPcmToFinish(sessionId);
+      const stillActive = await this.waitForAcousticDrain(sessionId);
+      if (!stillActive || sessionId !== this.streamSessionId) return;
+      if (this.naturalQueue.length > 0 || this.isDrainingNaturalQueue) return;
+
+      const opts = this.naturalQueueOptions;
+      this.naturalQueueOptions = null;
+      this.markSpeechEnded(true);
+      opts?.onEnd?.();
+    } finally {
+      if (sessionId === this.streamSessionId) {
+        this.isFinalizingNaturalQueue = false;
+      }
     }
   }
 
@@ -1729,10 +1842,7 @@ class SpeechService {
         if (this.naturalQueue.length > 0) {
           void this.drainNaturalQueue(sessionId);
         } else if (this.naturalQueueStreamEnded) {
-          const opts = this.naturalQueueOptions;
-          this.naturalQueueOptions = null;
-          this.markSpeechEnded(true);
-          opts?.onEnd?.();
+          void this.finalizeNaturalQueuePlayback(sessionId);
         }
       }
     }
